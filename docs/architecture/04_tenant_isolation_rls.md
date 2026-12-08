@@ -1,6 +1,6 @@
 # 04 — Tenant Isolation Design (PostgreSQL RLS and every other layer)
 
-Stage 0 deliverable · Status: **Draft for owner review**
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): application-side controls restated for Spring Boot (§1, §4, §6, §7). Database design (§2, §3) unchanged.
 
 Principle (CONFIRMED, BRD §10 / playbook §2): isolation is enforced in **several independent layers**, so no single bug exposes another tenant's data. Tenant context is **derived from the authenticated session or a trusted server event, never from client input**.
 
@@ -9,12 +9,13 @@ Principle (CONFIRMED, BRD §10 / playbook §2): isolation is enforced in **sever
 | # | Layer | Control | Fails safe because… |
 |---|---|---|---|
 | 1 | Authentication | Session → user → **active membership** → tenant_id + role | No membership → 403 before any query |
-| 2 | API authorization | Guards check permission; resource lookups are tenant-scoped; cross-tenant IDs return **404** | Route params never include tenant_id |
-| 3 | Data access layer | Single `withTenant(tx)` helper is the only way to get a DB handle; lint bans raw pool imports | Unset context → RLS returns zero rows |
+| 2 | API authorization | Spring Security method security (`@PreAuthorize`) checks permissions; resource lookups are tenant-scoped; cross-tenant IDs return **404** | Route params never include tenant_id |
+| 3 | Data access layer | `TenantAwareJpaTransactionManager` sets context at every transaction begin; ArchUnit forbids DB access outside `@Transactional` services (§4) | Unset context → RLS returns zero rows |
+| 3b | ORM filter | Hibernate `@TenantId` adds the tenant predicate to JPA queries and inserts (§4.6) | Independent of RLS; mismatch fails closed |
 | 4 | **PostgreSQL RLS** | `ENABLE` + `FORCE ROW LEVEL SECURITY` on every tenant table; runtime role is not owner and has `NOBYPASSRLS` | Even a buggy query cannot read other tenants |
 | 5 | Referential integrity | Composite FKs `(tenant_id, x_id)` | Cannot link a row to another tenant's parent |
 | 6 | Jobs | Job payload has tenant_id written by trusted server code; worker wrapper sets DB context | Job without tenant cannot touch tenant tables |
-| 7 | Cache / pub-sub | Key builder enforces `t:{tenant_id}:` prefix | Raw Redis client not exported |
+| 7 | Cache / pub-sub | Key builder enforces `t:{tenant_id}:` prefix | Raw Valkey client not injectable outside `platformcore` |
 | 8 | Files | Object keys `tenants/{tenant_id}/…`; private bucket; short-lived presigned URLs issued after authz | Client never supplies storage keys |
 | 9 | Vector retrieval | RLS + explicit tenant/collection filter + collection allowlist from assistant config | Two independent filters |
 | 10 | AI context | Prompt assembled from one tenant's data only; no cross-tenant memory or fine-tuning | Builder accepts a single TenantContext |
@@ -27,7 +28,7 @@ Principle (CONFIRMED, BRD §10 / playbook §2): isolation is enforced in **sever
 |---|---|---|---|---|---|
 | `app_migrator` | yes (CI/deploy only) | **yes** | no | Migration runner | Never used at runtime. Credentials held only by the deployment pipeline. |
 | `app_runtime` | yes | no | **no** | api + worker | DML on tenant tables only via RLS. No DDL. No access to `wa_credentials.token_ciphertext` column except via worker function. |
-| `app_platform` | yes | no | no | `platform-admin` module only (separate pool) | Cross-tenant SELECT on **operational** tables (tenants, subscriptions, usage_counters, webhook_events, outbox, ai_runs metadata) via explicit policies. Tenant **content** only during an active support session (see §5). |
+| `app_platform` | yes | no | no | `platformadmin` module only (separate DataSource and pool) | Cross-tenant SELECT on **operational** tables (tenants, subscriptions, usage_counters, webhook_events, event_publication, scheduled_tasks, job_dead_letters, ai_runs metadata) via explicit policies. Tenant **content** only during an active support session (see §5). |
 | `app_routing` | no (NOLOGIN) | no | no | Owner of `SECURITY DEFINER` routing functions | SELECT on `(phone_number_id, tenant_id, status)` of `wa_phone_numbers` only. |
 | `app_readonly_analytics` | optional later | no | no | BI | Not in MVP. |
 
@@ -64,7 +65,7 @@ Behaviour when no tenant is set: `current_setting(..., true)` returns NULL, so `
 |---|---|
 | `tenant_memberships` | `tenant_isolation` as above **plus** `SELECT` policy `USING (user_id = app.current_user_id())`, so a user can list their own memberships before choosing a tenant. |
 | `tenants` | `SELECT USING (id = app.current_tenant_id() OR id IN (SELECT tenant_id FROM tenant_memberships WHERE user_id = app.current_user_id() AND status='active'))`; `UPDATE` only `id = app.current_tenant_id()`. INSERT happens only through the `create_tenant_with_owner()` security-definer function, so registration is atomic. |
-| `users`, `sessions` (platform) | No tenant RLS. Access via the `identity` module only. `app_runtime` gets `SELECT` on non-secret columns via column grants. |
+| `users`, `user_sessions` (platform) | No tenant RLS. Access via the `identity` module only. `app_runtime` gets `SELECT` on non-secret columns via column grants. |
 | `webhook_events` | No `app_runtime` access to unresolved rows except via the ingestion function. After resolution, tenant-scoped SELECT for the ops view. |
 | `audit_logs` | `INSERT` allowed (WITH CHECK tenant match or NULL for platform actions). **No UPDATE/DELETE grants to anyone except retention job role.** |
 | `wa_credentials` | Tenant RLS **and** column-level `REVOKE SELECT (token_ciphertext, token_dek_wrapped)` from `app_runtime`. Decryption happens via `app.get_wa_token(waba_account_id)`, a SECURITY DEFINER function callable only by the worker connection (separate role `app_worker` if D-04 approves; otherwise guarded in code). |
@@ -87,21 +88,73 @@ GRANT EXECUTE ON FUNCTION app.resolve_tenant_by_phone_number_id(text) TO app_run
 
 The function returns only a tenant ID. Callers then open a tenant-scoped transaction. Unknown numbers are stored as `webhook_events.status = 'unroutable'` and alerted on.
 
-## 4. Setting tenant context safely (application side)
+## 4. Setting tenant context: Spring transaction strategy
 
-```ts
-// Illustrative only: implemented in Stage 2, not now.
-await db.transaction(async (tx) => {
-  await tx.execute(sql`
-    SELECT set_config('app.tenant_id', ${ctx.tenantId}, true),
-           set_config('app.user_id',   ${ctx.userId},   true)`);
-  return fn(tx);
-});
-```
+### 4.1 Requirements the strategy must meet
 
-- `set_config(..., true)` is **transaction-local**. It disappears at COMMIT/ROLLBACK, so pooled connections (including PgBouncer in transaction mode) cannot carry one tenant's context into another request (risk R-04).
-- All tenant work runs inside `withTenant(ctx, fn)`. A request-scoped NestJS interceptor builds `ctx` from the session, never from headers, body or query.
-- **Tests:** (a) a fresh transaction sees zero rows; (b) concurrent requests for tenants A and B on a pool of size 1 never see each other's rows; (c) the CI catalogue check fails on any table with `tenant_id` but without `FORCE RLS` and a `tenant_isolation` policy.
+1. Every SQL statement that touches a tenant table runs **inside a transaction whose first statement sets** `app.tenant_id` and `app.user_id` with `set_config(name, value, true)` (transaction-local).
+2. Context comes from a trusted source only: the authenticated session (HTTP), or the job/event payload written by server code (worker). Never from headers, body or query.
+3. Missing context **fails closed** (RLS sees NULL, so zero rows and rejected writes). It never falls back to "all tenants".
+4. Context cannot leak across pooled connections, threads or requests.
+5. One source of truth feeds both RLS and Hibernate `@TenantId` (§4.6).
+
+### 4.2 Components
+
+| Component | Responsibility |
+|---|---|
+| `TenantContext` (module `shared`) | Immutable record `(tenantId, userId, supportSessionId, correlationId)`. Bound with **`ScopedValue`** (final in Java 25 — VERIFY; fallback: `ThreadLocal` with strict clear-in-finally). Exposes `TenantContext.current()` / `TenantContext.runAs(ctx, callable)`. |
+| `TenantContextFilter` (HTTP) | Runs **after** Spring Security authentication. Takes `tenantId` from the verified session's active membership (05 §2.4) and binds `TenantContext` for the rest of the request. Requests without an active membership on tenant routes are rejected before any controller runs. |
+| `TenantAwareJpaTransactionManager` | Subclass of `JpaTransactionManager`. Overrides `doBegin(...)`: after `super.doBegin` it obtains the transaction's JDBC connection and executes **one** parameterised statement: `SELECT set_config('app.tenant_id', ?, true), set_config('app.user_id', ?, true), set_config('app.support_session_id', ?, true)`. Absent values are set to `''`, which `app.current_tenant_id()` turns into NULL. This is the only tenant DataSource transaction manager. `JdbcClient` and JPA share the same transaction, so both are covered. |
+| `TenantTransactions` helper (worker) | `TenantContext.runAs(ctx, () -> transactionTemplate.execute(...))`. Used by every job handler and event listener. |
+| `PlatformTransactionManager` for `app_platform` DataSource | A separate DataSource, EntityManager-free (`JdbcClient` only), and a separate transaction manager that sets `app.support_session_id` only (04 §5). |
+
+### 4.3 Rules (enforced by tests and ArchUnit)
+
+- `spring.jpa.open-in-view=false`. No lazy loading outside transactions.
+- Repositories and `JdbcClient` may only be called from `@Service` classes whose public methods are `@Transactional` (ArchUnit rule). Any code path that reaches the DB outside a transaction runs in autocommit **without** context, so it sees zero rows (fail closed). A Hibernate `StatementInspector` in dev/test throws if a statement runs with no active Spring transaction, which turns silent empty results into test failures.
+- `@Transactional` **self-invocation** (calling a transactional method from inside the same bean bypasses the proxy, so no transaction starts) is banned by an ArchUnit/Error Prone check and covered by tests.
+- `REQUIRES_NEW` and nested transactions call `doBegin` again and therefore re-apply the context automatically.
+- The tenant **cannot change within a transaction**. `TenantContext.runAs` throws if called with a different tenant while a transaction is active.
+- No network calls inside transactions (02 §9), so connections are held briefly and pool exhaustion cannot stall unrelated tenants.
+
+### 4.4 Thread, async and pooling behaviour
+
+| Situation | Behaviour |
+|---|---|
+| Virtual threads (request handling) | `ScopedValue`/`ThreadLocal` is per virtual thread, so each request has its own context |
+| `@Async`, `CompletableFuture`, executors | Context is **not** propagated implicitly (`ScopedValue` scope ends; ThreadLocal not inherited). Use a `TaskDecorator` that copies `TenantContext` only where explicitly needed. Default: async code receives `tenantId` as an argument and calls `runAs`. |
+| Modulith async event listeners | Run on another thread after commit with **no inherited context by design**. Every event record carries `tenantId`, and the listener calls `TenantTransactions.run(event.tenantId(), …)`. |
+| db-scheduler task execution | Task data carries `tenantId`. The handler wrapper binds context and opens the transaction (09 §4). |
+| HikariCP / PgBouncer (transaction mode) | `set_config(..., true)` ends at COMMIT/ROLLBACK. A connection returned to the pool carries no tenant state. **Never** use session-level `SET`, and **never** use Hikari `connectionInitSql` for tenant context. |
+
+### 4.5 Tests (Stage 2 exit evidence)
+
+(a) A fresh transaction with no context sees zero rows on every tenant table (catalogue-driven).
+(b) Interleaved A/B transactions on a **pool of size 1** never see each other's rows.
+(c) `REQUIRES_NEW` inside a tenant-A transaction still sees only A.
+(d) Async listener without `runAs` sees zero rows.
+(e) Self-invocation detection test.
+(f) CI catalogue check: every table with `tenant_id` has `FORCE RLS` and a `tenant_isolation` policy.
+(g) Hibernate tenant and RLS tenant mismatch fails closed (§4.6).
+
+### 4.6 Hibernate `@TenantId` and how it interacts with RLS
+
+`@TenantId` (Hibernate discriminator multi-tenancy) is a **second, independent application-level filter**. It does **not** replace RLS.
+
+| Topic | Behaviour and design rule |
+|---|---|
+| Configuration | Each tenant-owned JPA entity has `@TenantId UUID tenantId`. A `CurrentTenantIdentifierResolver<UUID>` bean reads `TenantContext.current().tenantId()`. If no context exists it returns a **nil sentinel UUID** (not null), so Hibernate still filters and finds nothing. `isRoot()` is never true at runtime. |
+| Inserts | Hibernate fills `tenant_id` from the resolver. If an entity carries a different tenant, Hibernate rejects it (VERIFY exact exception in Hibernate 7). RLS `WITH CHECK` rejects it independently. |
+| HQL / JPQL / Criteria / Spring Data derived queries | Hibernate adds `tenant_id = :current` automatically. |
+| `EntityManager.find` / `findById` | Filtering by primary key has had edge cases across Hibernate versions (VERIFY in a Stage 2 test). **RLS covers this path regardless.** |
+| **Native SQL** (`JdbcClient`, `@Query(nativeQuery = true)`) | **Not filtered by Hibernate.** Rule: every native query on a tenant table includes `tenant_id = :tenantId` explicitly, checked by a review checklist and a test helper that scans `@Query(nativeQuery=true)` strings. RLS is the guarantee. Hybrid vector search (07 §9) is native SQL, so RLS plus the explicit predicate apply. |
+| Bulk HQL update/delete | Expected to be filtered (VERIFY). RLS enforces regardless. |
+| Background jobs | Same resolver, same `TenantContext`: a job bound to tenant T gets both Hibernate and RLS filters for T. |
+| Connection pooling | `@TenantId` holds no connection state, so pooling is unaffected. The RLS context is transaction-local (§4.4). |
+| Second-level / query cache | **Disabled** for tenant entities in MVP, which removes any cache-key tenancy risk. |
+| Relationships and composite FKs | Aggregates reference other aggregates **by ID** (UUID fields), not `@ManyToOne`. This avoids JPA mapping conflicts between `tenant_id` used both as `@TenantId` and as part of composite FKs. Composite FKs are enforced in the DB (03 §1). Within an aggregate, child collections use `@OneToMany` keyed by parent ID, and `tenant_id` is filled by `@TenantId`. |
+| Platform admin (cross-tenant reads) | Does **not** use JPA entities. It uses `JdbcClient` read models on the `app_platform` DataSource, so `@TenantId` never needs to be bypassed. |
+| Disagreement between layers | If the Hibernate tenant and the RLS tenant ever differed, queries would return nothing and inserts would fail (fail closed). Both are fed from `TenantContext` only; test (g) proves it. |
 
 ## 5. Platform Super Admin and support access
 
@@ -112,14 +165,15 @@ await db.transaction(async (tx) => {
 
 ## 6. Background jobs
 
-- Producers (trusted server code) put `tenantId` in every job payload. The job ID is deterministic: `{queue}:{tenantId}:{subjectId}:{discriminator}`.
-- The worker's `TenantJob` base class validates the payload schema, loads the tenant, **skips jobs for suspended/archived tenants** (except billing/retention), and runs the handler inside `withTenant`.
+- Producers (trusted server code) put `tenantId` in every event record and db-scheduler task-data object. Task instance IDs are deterministic: `{tenantId}:{subjectId}[:{discriminator}]` (09 §3).
+- The worker's `TenantTask` base handler validates the task data, loads the tenant, **skips work for suspended/archived tenants** (except billing/retention), and runs the handler inside `TenantTransactions.run(tenantId, …)` (§4.2).
+- `event_publication` and `scheduled_tasks` are **platform tables** (no `tenant_id` column, no RLS). Their serialized payloads contain **only IDs** (tenantId, subject IDs), never message text, names or phone numbers. They are never exposed through tenant APIs.
 - Platform jobs (e.g. retention sweeps, analytics rollups) loop **per tenant**, each in its own tenant transaction, never one cross-tenant query.
-- Fairness: per-tenant concurrency caps through a Redis semaphore keyed `t:{tenantId}:sem:{queue}`, so one tenant cannot starve others. BullMQ "groups" are a paid Pro feature and are **not** assumed.
+- Fairness: per-tenant concurrency caps through a Valkey semaphore keyed `t:{tenantId}:sem:{task}`. When a tenant is at its cap, the handler reschedules itself a few seconds later instead of blocking a worker thread, so one tenant cannot starve others.
 
 ## 7. Cache, pub/sub and rate limits
 
-- Only `TenantCache.forTenant(ctx)` produces keys, always `t:{tenantId}:{namespace}:{key}`. Platform keys use `p:` and are reviewed.
+- Only `TenantCache.forTenant(ctx)` produces keys, always `t:{tenantId}:{namespace}:{key}`. Platform keys use `p:` and are reviewed. The raw Lettuce/Valkey client bean is not injectable outside `platformcore` (ArchUnit rule).
 - SSE: the server subscribes a connection to `t:{tenantId}:inbox` (plus `t:{tenantId}:u:{userId}`) from the **session**. Clients cannot choose channels.
 - No caching of AI responses across conversations in MVP.
 

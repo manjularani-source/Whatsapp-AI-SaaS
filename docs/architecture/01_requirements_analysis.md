@@ -27,7 +27,7 @@ Labels used throughout the architecture pack:
 | FR-08 | Workflows | Event + scheduled triggers; conditions, actions, delays, retries, logs, cancellation; 4 initial templates; tenant/plan/consent/WhatsApp rules; idempotency; execution view | `workflows` | 8 |
 | FR-09 | Billing | Configurable plans, trials, monthly/annual; Razorpay server-side + verified webhooks; never trust client payment status; usage limits; upgrade/downgrade/cancel/failed payment/grace; provider charges visible separately | `billing`, `metering` | 9 |
 | FR-10 | Analytics | Tenant counts/trends; usage vs limits; Super Admin platform metrics without leakage; defined formulas/time zones; authorized exports | `analytics` | 10 |
-| FR-11 | Admin & support | Tenant status/plans/config; justified + audited support access; ops dashboards (webhooks, queues, AI, payments); feature flags | `platform-admin` | 3, 11 |
+| FR-11 | Admin & support | Tenant status/plans/config; justified + audited support access; ops dashboards (webhooks, queues, AI, payments); feature flags | `platformadmin` | 3, 11 |
 | NFR | Security & privacy | Multi-layer isolation; cross-tenant tests across reads/writes/exports/search/vectors/jobs/files/analytics; deny by default; TLS; managed secrets or envelope encryption; no secrets/PII in logs; upload validation; webhook signatures + replay protection; rate limits; audit logs; retention/backup/restore; Indian privacy law; 99.5 % availability planning target; async AI | cross-cutting | 1–11 |
 
 MVP acceptance criteria (BRD §14) are traced to backlog items in [12_backlog_and_dependencies.md](12_backlog_and_dependencies.md).

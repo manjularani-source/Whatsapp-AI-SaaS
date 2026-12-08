@@ -1,16 +1,39 @@
 # 08 — API Inventory (OpenAPI outline)
 
-Stage 0 deliverable · Status: **Draft for owner review**
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): contract generation pipeline for Spring Boot → TypeScript (§1.1). Endpoint inventory unchanged.
 
 ## 1. Conventions
 
-- Base path `/api/v1`. JSON. OpenAPI 3.1 is generated from code in Stage 1 onward and published to `docs/api/openapi.json`.
-- Auth: `__Host-sid` session cookie. The **tenant comes from the session's active tenant and is never a path or body parameter.** Platform admin routes live under `/api/v1/platform/*`.
+- Base path `/api/v1`. JSON. OpenAPI 3.1 generated from the Spring Boot code by springdoc-openapi and committed to `contracts/openapi/openapi.json` (§1.1).
+- Auth: `__Host-sid` session cookie plus the CSRF token header `X-XSRF-TOKEN` on state-changing requests (05 §1.1). The **tenant comes from the session's active tenant and is never a path or body parameter.** Platform admin routes live under `/api/v1/platform/*`.
 - Errors: RFC 9457 `application/problem+json` with a stable `code`. 404 is used for "not found or not yours".
 - Pagination: cursor-based (`?cursor=&limit=` ≤ 100), response `{ data, nextCursor }`.
 - Idempotency: `Idempotency-Key` header **required** on POSTs that send messages, create exports or start payments. Stored 24 h, scoped per tenant and user.
 - Rate limits: per IP for public endpoints; per user and per tenant for authenticated ones. `429` with `Retry-After`.
 - Each route declares a permission (see 05 §2.2). "Perm" below lists it.
+
+### 1.1 OpenAPI generation and TypeScript client pipeline
+
+```mermaid
+flowchart LR
+    J[Spring controllers + DTO records\n+ Bean Validation + @Schema] --> T[OpenApiContractExportTest\nboots context with Testcontainers,\nGET /v3/api-docs]
+    T --> O[contracts/openapi/openapi.json\ncommitted]
+    O --> D[oasdiff: breaking-change check vs main]
+    O --> G[openapi-typescript → contracts/typescript/src/schema.d.ts\n+ openapi-fetch typed client]
+    G --> W[web imports @contracts/api\ntsc --noEmit]
+```
+
+| Step | Design |
+|---|---|
+| Source of truth | Spring controllers and **Java record DTOs** (never JPA entities) with Bean Validation (`@NotNull`, `@Size`, `@Pattern`…) and `@Schema` annotations. Every operation has an explicit `operationId`. |
+| Spec generation | **springdoc-openapi 3.x** (02 §6.2). Generated in a dedicated **integration test** (`OpenApiContractExportTest`) that starts the app context against Testcontainers, fetches `/v3/api-docs`, normalises it (sorted keys, stable ordering) and writes `contracts/openapi/openapi.json`. This needs no running server and is deterministic in CI. |
+| Spec conventions | OpenAPI 3.1; problem+json `ProblemDetail` schema on all 4xx/5xx; enums as strings; `nullable` explicit; UUID `format: uuid`; timestamps `date-time`; cookie auth security scheme; CSRF header documented; pagination envelope schema; `Idempotency-Key` header parameter where required. Permission keys exported as an enum schema (05 §2.2). |
+| Drift check (CI) | The backend job regenerates the spec and **fails if it differs from the committed file**, so contract changes are always explicit in PRs. |
+| Breaking-change check (CI) | **oasdiff** (Apache-2.0, VERIFY) compares the PR spec with `main`. Breaking changes fail unless the PR carries a `contract-breaking` label approved by the owner. |
+| TS generation | `contracts/typescript` (pnpm package `@contracts/api`): **openapi-typescript** generates `schema.d.ts`; **openapi-fetch** provides a tiny typed `fetch` client (both MIT, VERIFY versions). The web job regenerates and **fails on diff**, then runs `tsc --noEmit` on `web/`, so any backend contract change that breaks the UI fails CI. |
+| Why not orval/hey-api | More generated code and dependencies. Considered as an option if typed React Query hooks or generated Zod schemas become valuable. Zod form schemas in the web, if needed, are hand-written or generated from the spec (UX only; the server stays authoritative). |
+| Client behaviour | Shared wrapper: base URL `/api/v1` (same-site via Next.js rewrite), `credentials: 'include'`, CSRF header from the `XSRF-TOKEN` cookie, problem+json error mapping, `Idempotency-Key` generation for flagged operations. |
+| Production exposure | `/v3/api-docs` and Swagger UI are **disabled in production** (`springdoc.api-docs.enabled=false`) and enabled only in local/staging. |
 
 ## 2. Public & auth
 
@@ -144,8 +167,8 @@ Stage 0 deliverable · Status: **Draft for owner review**
 | POST | `/platform/tenants/{id}/status` | Suspend / reactivate / archive (reason required) |
 | GET/POST/PATCH | `/platform/plans[/{id}]` | Plan & limits management |
 | GET/PATCH | `/platform/feature-flags` · `/platform/settings` | Flags and settings |
-| GET | `/platform/ops/webhooks` · `/ops/queues` · `/ops/ai-errors` · `/ops/payments` | Operational dashboards |
-| POST | `/platform/ops/webhooks/{id}/replay` · `/ops/dead-letters/{id}/retry` | Safe replay |
+| GET | `/platform/ops/webhooks` · `/ops/jobs` (scheduled/overdue tasks, event publications) · `/ops/ai-errors` · `/ops/payments` | Operational dashboards |
+| POST | `/platform/ops/webhooks/{id}/replay` · `/ops/dead-letters/{id}/replay` · `/ops/dead-letters/{id}/discard` (note required) | Safe replay |
 | POST | `/platform/support-sessions` · DELETE `/platform/support-sessions/{id}` | Start/end time-boxed support session |
 | GET | `/platform/metrics` | Platform aggregates |
 
@@ -156,4 +179,4 @@ Stage 0 deliverable · Status: **Draft for owner review**
 | GET | `/webhooks/meta/whatsapp` | Verification challenge | verify token |
 | POST | `/webhooks/meta/whatsapp` | Events | `X-Hub-Signature-256` |
 | POST | `/webhooks/razorpay` | Payment/subscription events | `X-Razorpay-Signature` (HMAC-SHA256, webhook secret); dedupe on event ID header (VERIFY header name) |
-| GET | `/health/live` · `/health/ready` | Liveness / readiness (DB, Redis) | none; no internals exposed |
+| GET | `/actuator/health/liveness` · `/actuator/health/readiness` | Spring Boot Actuator probes (readiness includes PostgreSQL; Valkey reported but non-fatal) | none; no details exposed; other Actuator endpoints only on internal management port |

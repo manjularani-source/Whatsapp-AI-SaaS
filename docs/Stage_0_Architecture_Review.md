@@ -2,7 +2,7 @@
 
 **Project:** Multi-Tenant AI-Powered WhatsApp Automation SaaS
 **Stage:** 0 — Requirements analysis and solution architecture
-**Status:** **Submitted for owner review. No coding performed.**
+**Status:** **Completed — pending architecture approval. No coding performed.** Revision 2 (8 Dec 2026): architecture pack revised for the owner-selected **Option B (Spring Boot)**; D-01, D-04 and D-13 are pending formal approval.
 **Date:** 8 December 2026
 **Inputs:** `docs/WhatsApp_AI_SaaS_BRD.docx` (v1.1), `docs/Claude_Code_Stagewise_Playbook.docx` (v1.1), `docs/README.md`, `PROJECT_STATUS.md`, Git history
 
@@ -10,12 +10,12 @@
 
 ## 1. Executive summary
 
-The BRD describes a sound, achievable MVP. The recommended architecture is a **modular monolith** with three processes: a Next.js dashboard, a backend API and a backend worker. The backend framework is decision D-01. The original pack assumed NestJS. After a deeper owner-requested evaluation ([15_backend_framework_comparison.md](architecture/15_backend_framework_comparison.md)), the **PROPOSED** recommendation is now **Spring Boot**. This is not approved. They sit on **PostgreSQL with Row-Level Security and pgvector**, Redis-backed queues and private S3-compatible storage, and integrate with Meta WhatsApp Cloud API (Embedded Signup, Tech Provider model), OpenAI (behind a provider abstraction) and Razorpay.
+The BRD describes a sound, achievable MVP. The architecture is a **modular monolith**: one **Spring Boot (Java)** application run as `api` and `worker` profiles, plus a **Next.js + TypeScript** dashboard that calls it through a generated TypeScript client. The owner selected Spring Boot (Option B) after the evaluation in [15_backend_framework_comparison.md](architecture/15_backend_framework_comparison.md). **D-01 is pending formal approval.** The backend sits on **PostgreSQL with Row-Level Security and pgvector**, which also holds the job store (db-scheduler) and the transactional outbox (Spring Modulith event publication registry). Valkey is used for rate limits, pub/sub and cache; private S3-compatible storage and ClamAV handle files. The platform integrates with Meta WhatsApp Cloud API (Embedded Signup, Tech Provider model), OpenAI (behind a provider abstraction) and Razorpay.
 
-Tenant isolation is designed in **twelve independent layers** (04). The core is three things:
+Tenant isolation is designed in **thirteen independent layers** (04), including Hibernate `@TenantId` as an application-level filter on top of RLS. The core is three things:
 
 1. Tenant context comes only from the authenticated session or from a trusted webhook routing function.
-2. Every tenant table has `FORCE ROW LEVEL SECURITY`, under a non-owner runtime database role, with transaction-local context.
+2. Every tenant table has `FORCE ROW LEVEL SECURITY`, under a non-owner runtime database role, with transaction-local context set by a custom Spring transaction manager at every transaction begin.
 3. Composite tenant foreign keys make cross-tenant references structurally impossible.
 
 A canary-based cross-tenant test suite runs in CI from Stage 2 onward.
@@ -29,7 +29,7 @@ The review found **20 requirement gaps** and **14 ambiguities**. The most materi
 - Telugu/Hindi romanised input;
 - children's data at the preschool.
 
-**26 decisions** need the owner's approval before the dependent stages start ([14_decision_register.md](architecture/14_decision_register.md)).
+**32 decisions** (D-01 … D-30, including D-05b and D-05c) need the owner's approval before the dependent stages start ([14_decision_register.md](architecture/14_decision_register.md)).
 
 Long-lead external dependencies should start now, in parallel with Stage 1: **Meta business verification / Tech Provider / app review** and **legal review**. These, not engineering, are the most likely cause of schedule slip.
 
@@ -51,7 +51,7 @@ The .docx files were read in full by extracting their text with Python's standar
 | # | Deliverable (Stage 0 task) | File |
 |---|---|---|
 | 1, 2 | Requirements analysis, traceability, gaps, ambiguities, assumptions, risks | [architecture/01_requirements_analysis.md](architecture/01_requirements_analysis.md) |
-| 3, 4 | System architecture, context/component diagrams, module boundaries, **NestJS vs Spring Boot**, repo structure, sequence diagrams | [architecture/02_system_architecture.md](architecture/02_system_architecture.md) |
+| 3, 4 | System architecture (Spring Boot), context/component diagrams, Modulith module boundaries, **verified version & licence baseline**, repo structure, sequence diagrams | [architecture/02_system_architecture.md](architecture/02_system_architecture.md) |
 | 5 | Database schema, ERDs, data dictionary, retention, vector storage, migrations | [architecture/03_data_model.md](architecture/03_data_model.md) |
 | 6 | Tenant isolation incl. **PostgreSQL RLS** policies, DB roles, jobs, cache, files, vectors, analytics, test matrix | [architecture/04_tenant_isolation_rls.md](architecture/04_tenant_isolation_rls.md) |
 | 7 | Authentication, authorisation, roles and permission matrix | [architecture/05_auth_rbac.md](architecture/05_auth_rbac.md) |
@@ -72,17 +72,19 @@ Playbook Stage 0 deliverables are all covered: architecture pack, ERD, data dict
 
 | Area | Recommendation | Ref |
 |---|---|---|
-| Style | Modular monolith (web, api, worker) from one monorepo; no microservices | 02 §1 |
+| Style | Modular monolith: one Spring Boot application (profiles `api`, `worker`) + Next.js `web`, in one repository; Spring Modulith module boundaries; no microservices | 02 §1, §4 |
 | Backend | **PROPOSED (revised): Spring Boot 4.x on Java 25/21 LTS**, Next.js + TypeScript dashboard. Weighted score 85.1 vs 77.2 for NestJS (technical-only 84.6 vs 80.2). Earlier NestJS recommendation in 02 §5 is superseded. | 15, D-01 |
-| Data access | Drizzle ORM + hand-reviewed SQL migrations for RLS, grants and functions | D-04 |
+| Data access | Spring Data JPA (Hibernate 7, `@TenantId`) for aggregates + `JdbcClient` for native SQL; Flyway SQL migrations for RLS, grants and functions | 03 §7–8, D-04 |
 | Isolation | `tenant_id` on every tenant table; `FORCE RLS`; non-owner `app_runtime` role; transaction-local context; composite FKs; security-definer webhook routing; separate `app_platform` pool for Super Admin; support sessions for content access | 04 |
-| Auth | Built-in auth: argon2id, opaque server-side sessions in HttpOnly cookies, TOTP MFA mandatory for Super Admins; fixed roles Owner/Manager/Agent | 05, D-05 |
-| WhatsApp | Tech Provider + Embedded Signup; one webhook endpoint routed by `phone_number_id`; HMAC verification on raw body; persist-then-ACK with outbox; one pre-send policy gate for consent, 24 h window, templates, ownership and quotas | 06, D-08 |
+| Auth | Spring Security 7: argon2id, opaque hashed-token server-side sessions in HttpOnly cookies, CSRF SPA pattern, method security with `PERM_*` authorities, TOTP MFA mandatory for Super Admins; fixed roles Owner/Manager/Agent | 05, D-05, D-05c |
+| WhatsApp | Tech Provider + Embedded Signup; one webhook endpoint routed by `phone_number_id`; HMAC verification on raw body; persist-then-ACK with transactional event publication; one pre-send policy gate for consent, 24 h window, templates, ownership and quotas | 06, D-08 |
 | AI | Provider abstraction (OpenAI first), structured outputs, deterministic grounding and numeric-claim checks, escalation rules, ownership state machine with version check at send time, no prompt storage by default | 07, D-10 |
 | RAG | pgvector HNSW + keyword hybrid search, tenant + collection filters on top of RLS, **Quick Facts** for prices and availability, versioned documents with atomic switch, ≤ 24 h deletion of derived data | 07 §7–9 |
-| Jobs | BullMQ + transactional outbox; at-least-once with idempotent handlers; per-tenant fairness; dead-letter visibility | 09, D-13 |
+| Jobs | Spring Modulith event publication registry (outbox) + db-scheduler on PostgreSQL; deterministic task IDs; at-least-once with idempotent handlers; per-tenant fairness; `job_dead_letters` with operator replay | 09, D-13 |
 | Billing | Razorpay Orders per period first; webhook is source of truth; server-side quotas | 13, D-12 |
-| Hosting | DigitalOcean BLR1 for pilot/MVP (~US$100–185/month pilot, ~US$230–400 launch, list prices to VERIFY); AWS ap-south-1 if managed KMS is required | 11, D-14 |
+| Hosting | DigitalOcean BLR1 for pilot/MVP (~US$145–245/month pilot, ~US$265–440 launch with JVM sizing and a ClamAV container; list prices to VERIFY); AWS ap-south-1 if managed KMS is required | 11, D-14 |
+| API contract | springdoc-openapi → committed `contracts/openapi/openapi.json` → openapi-typescript + openapi-fetch client for Next.js; drift and breaking-change checks in CI | 08 §1.1 |
+| Documents | Tika detection + PDFBox + POI streaming in an isolated child JVM; ClamAV fail-closed; POI zip-bomb limits | 07 §8, D-16 |
 
 ## 5. Most important gaps and ambiguities (full list in 01)
 
@@ -107,8 +109,8 @@ Full table with options and rationale: [14_decision_register.md](architecture/14
 
 | Needed before | Decisions |
 |---|---|
-| **Stage 1** | D-01 backend framework (PROPOSED: Spring Boot — see 15) · D-04 stack bundle · D-13 BullMQ + outbox · D-19 repo visibility/code-scanning cost · D-20 repo structure · D-26 commit policy |
-| **Stage 2** | D-05 built-in auth (+CAPTCHA, breached passwords) · D-05b multi-tenant membership · D-06 permission matrix · D-11 retention (schema impact; legal input) |
+| **Stage 1** | D-01 backend framework (PROPOSED: Spring Boot — see 15) · D-04 stack bundle · D-13 Modulith events + db-scheduler · D-27 product/base package name · D-28 Valkey/S3 emulator licensing · D-30 Spring Boot line · D-19 repo visibility/code-scanning cost · D-20 repo structure · D-26 commit policy |
+| **Stage 2** | D-05 built-in auth (+CAPTCHA, breached passwords) · D-05b multi-tenant membership · D-05c session storage · D-29 TOTP library · D-06 permission matrix · D-11 retention (schema impact; legal input) |
 | **Stage 3** | D-02 India/INR/GST/timezone · D-09 support-access policy |
 | **Stage 4** | D-07 pilot numbers · D-08 Tech Provider model · D-14 hosting (needed for staging) · D-23 latency targets |
 | **Stages 5–7** | D-10 AI provider/data handling · D-16 malware scanning · D-17 catalogue scope · D-18 file formats/OCR · D-24 languages · D-25 staff visibility |
@@ -121,19 +123,19 @@ Full table with options and rationale: [14_decision_register.md](architecture/14
 |---|---|
 | Stage and status | Stage 0 — Requirements & architecture: **PASS (deliverables complete), pending owner approval**. |
 | Scope delivered | All 14 requested Stage 0 tasks; all playbook Stage 0 deliverables. |
-| Files changed | **Created:** `docs/Stage_0_Architecture_Review.md`; `docs/architecture/01`–`14` (14 files). **Modified:** `PROJECT_STATUS.md` (placeholder replaced with status tracker). **Unchanged:** BRD, playbook, `docs/README.md`. |
+| Files changed | **Created:** `docs/Stage_0_Architecture_Review.md`; `docs/architecture/01`–`15` (15 files). **Modified:** `PROJECT_STATUS.md` (placeholder replaced with status tracker). **Revision 2:** 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14 revised for Spring Boot. 01 and 15 unchanged. **Unchanged:** BRD, playbook, `docs/README.md`. |
 | Database/API changes | None implemented. Designs only (03, 04, 08). |
 | Tests | Not applicable. No code exists. Verification done: every requirement FR-01…FR-11, NFR and §14 criterion traced to a design section and backlog item (01 §1, 12 §3). Relative links between documents checked by script. Git diff reviewed: only documentation files added or changed. |
-| Security | Threat model T-01…T-30; isolation design; no secrets, credentials or real customer data in any file (secret names only, as placeholders). |
+| Security | Threat model T-01…T-36 (T-31…T-36 Spring/Java-specific); isolation design; no secrets, credentials or real customer data in any file (secret names only, as placeholders). |
 | Acceptance criteria | "Approved architecture, ERD, API contract, security model and backlog; no coding before approval." **Deliverables: PASS. Approval: PENDING.** No coding: PASS. |
-| Known issues / limitations | (1) External facts (Meta endpoints/permissions/pricing/coexistence, OpenAI models/prices/data policy, Razorpay/RBI rules, DPDP Rules, cloud prices) come from the architect's knowledge as of mid-2026. Live documentation was **not** consulted in this stage. All are marked **VERIFY** and must be re-checked before the dependent stage. (2) Cost figures are approximate list prices, not quotes. (3) Mermaid diagrams render on GitHub and VS Code with a Mermaid extension, not in Word. (4) `git` is not on the PowerShell PATH on this machine (works in Git Bash). |
+| Known issues / limitations | (1) External facts (Meta endpoints/permissions/pricing/coexistence, OpenAI models/prices/data policy, Razorpay/RBI rules, DPDP Rules, cloud prices) come from the architect's knowledge as of mid-2026. Live documentation was **not** consulted for these in revision 1. Revision 2 checked Java/Spring/library versions with web searches (02 §6.2); items without a primary source remain marked **VERIFY** and must be re-checked before the dependent stage. (2) Cost figures are approximate list prices, not quotes. (3) Mermaid diagrams render on GitHub and VS Code with a Mermaid extension, not in Word. (4) `git` is not on the PowerShell PATH on this machine (works in Git Bash). |
 | Manual setup | Owner actions to start now: Meta Business verification and developer app, Tech Provider/app review; legal counsel engagement; Razorpay test account (by Stage 9); hosting account (by Stage 4). No secret values are needed for Stage 1. |
-| Git | Branch `main`. Stage 0 files are **not committed**: awaiting owner instruction (D-26). |
-| Next stage | Recommendation: approve the Stage 1 decisions (D-01, D-04, D-13, D-19, D-20, D-26), then authorise Stage 1 (Foundation). **Not started.** |
+| Git | Branch `main`. Revision 1 of the Stage 0 docs is in commit `24272c9` (made by the owner). Revision 2 changes are **uncommitted**; owner instruction is no branch, commit or push yet (D-26). |
+| Next stage | Recommendation: approve the Stage 1 decisions (D-01, D-04, D-13, D-19, D-20, D-26, D-27, D-28, D-30), then authorise Stage 1 (Foundation), whose plan and acceptance criteria are in 12 §2. **Not started.** |
 
 ## 9. Approval record
 
 | Item | Owner decision | Date | Notes |
 |---|---|---|---|
 | Stage 0 architecture | Approved / Rework | | |
-| Decision register D-01 … D-26 | Approved as recommended / with changes | | |
+| Decision register D-01 … D-30 | Approved as recommended / with changes | | |

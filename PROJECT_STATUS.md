@@ -4,7 +4,8 @@ Tracks completed stages, pending tasks, decisions and approvals.
 
 **Last updated:** 8 December 2026
 **Current stage:** Stage 0 — Requirements analysis & solution architecture: **COMPLETED — pending architecture approval**
-**Next permitted task:** None. Owner instruction (8 Dec 2026): do not start Stage 1; do not modify application code; do not create a branch, commit or pull request yet; preserve all Stage 0 documentation and current changes.
+**Selected architecture:** Option B — Spring Boot (Java) backend + Next.js/TypeScript dashboard (owner-selected; **D-01, D-04, D-13 PENDING OWNER APPROVAL**).
+**Next permitted task:** None. Owner instructions (8 Dec 2026): do not start Stage 1; do not write application code; do not install dependencies, deploy or provision; do not create a branch, commit or push; do not approve decisions on the owner's behalf.
 
 ## Stage tracker
 
@@ -25,12 +26,13 @@ Tracks completed stages, pending tasks, decisions and approvals.
 
 ## Stage 0 revisions
 
-- 8 Dec 2026: added [15_backend_framework_comparison.md](docs/architecture/15_backend_framework_comparison.md) at the owner's request. D-01 recommendation revised to **Spring Boot (PROPOSED, not approved)**. Pointers added in 02 §5, 14 and the Stage 0 report. Other stack-specific documents will be updated only after D-01 is approved.
+- 8 Dec 2026: added [15_backend_framework_comparison.md](docs/architecture/15_backend_framework_comparison.md) at the owner's request. D-01 recommendation revised to **Spring Boot (PROPOSED, not approved)**. Pointers added in 02 §5, 14 and the Stage 0 report. Other stack-specific documents were to be updated only after D-01 approval.
+- 8 Dec 2026 (revision 2): the owner selected Option B and asked for the pack to be finalised for it. Revised 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14 (plus status notes in 01, 15 and the Stage 0 report): Spring transaction strategy for tenant context, Hibernate `@TenantId` interplay, Spring Modulith + db-scheduler event/job design with dead letters, Spring Security design, OpenAPI → TypeScript client pipeline, safe document processing (Tika/PDFBox/POI, ClamAV, child-JVM isolation), verified version and licence baseline (02 §6.2), repository structure (`backend/`, `web/`, `contracts/`, `infra/`, `docs/`), and Stage 1 plan + acceptance criteria (12 §2). New decisions D-05c, D-27…D-30. Infrastructure estimate rose to ≈ US$145–245 (pilot) / 265–440 (launch) per month.
 
 ## Pending decisions
 
-26 decisions (D-01 … D-26) are pending. See [docs/architecture/14_decision_register.md](docs/architecture/14_decision_register.md).
-Needed before Stage 1: D-01 (backend), D-04 (stack bundle), D-13 (queue), D-19 (repo visibility / scanning cost), D-20 (repo structure), D-26 (commit policy).
+32 decisions (D-01 … D-30, plus D-05b, D-05c) are pending. See [docs/architecture/14_decision_register.md](docs/architecture/14_decision_register.md).
+Needed before Stage 1: D-01 (Spring Boot, PENDING OWNER APPROVAL), D-04 (Java stack bundle), D-13 (Modulith events + db-scheduler), D-19 (repo visibility / scanning cost), D-20 (repo structure), D-26 (commit policy), D-27 (product/base package name), D-28 (Valkey / S3 emulator licensing), D-30 (Spring Boot 4.2 vs 4.1).
 
 ## External dependencies (owner actions)
 
@@ -44,6 +46,7 @@ Needed before Stage 1: D-01 (backend), D-04 (stack bundle), D-13 (queue), D-19 (
 
 ## Known issues
 
-- External provider facts in the architecture pack are marked VERIFY and must be re-checked against live documentation before the dependent stage.
+- External provider facts in the architecture pack are marked VERIFY and must be re-checked against live documentation before the dependent stage. Java/Spring library versions were partly verified on 8 Dec 2026 (02 §6.2); open items: Spring Modulith 2.2 GA, springdoc line for Boot 4.2, Hibernate 7 licence/`@TenantId` edge cases, db-scheduler transaction participation and serializer options, Flyway version, pgvector-java, TOTP library, ClamAV memory.
+- Stack-specific risks to prove in Stage 1 spikes: tenant-context transaction manager, Modulith ↔ db-scheduler hand-off, contract generation via test, child-JVM parsing (Stage 6).
 - `git` is not on the Windows PowerShell PATH on the development machine (it works in Git Bash).
-- Stage 0 documents are intentionally uncommitted on `main` (owner instruction: no branch, commit or PR yet; see decision D-26).
+- The first Stage 0 version is in commit `24272c9` on `main` (committed by the owner). The revision 2 changes (Spring Boot finalisation) are uncommitted on top of it, per owner instruction (no commit or push yet; D-26).

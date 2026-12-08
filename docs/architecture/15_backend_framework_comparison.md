@@ -1,6 +1,6 @@
 # 15 — Backend Framework Comparison: NestJS (Option A) vs Spring Boot (Option B)
 
-Stage 0 supplementary deliverable · Status: **Draft for owner review. Informs decision D-01 (PROPOSED, not approved).**
+Stage 0 supplementary deliverable · Status: **Draft for owner review.** Informs decision D-01. Update 8 Dec 2026: the owner selected **Option B**; D-01 is **PENDING OWNER APPROVAL**. The knock-on changes listed in §19.1 have been applied (architecture pack revision 2), and current verified versions are in [02 §6.2](02_system_architecture.md), which supersedes the version notes below.
 Requested by the owner after reviewing [02_system_architecture.md](02_system_architecture.md). This document **supersedes the shorter comparison in 02 §5**.
 
 > Versions, licences and library capabilities below reflect the architect's knowledge as of mid-2026. Items marked **VERIFY** must be checked against current official documentation before Stage 1. Cost figures are approximate list prices, not quotes.

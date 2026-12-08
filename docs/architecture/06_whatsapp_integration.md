@@ -1,6 +1,6 @@
 # 06 — Meta WhatsApp Cloud API and Embedded Signup Integration
 
-Stage 0 deliverable · Status: **Draft for owner review**
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): webhook persistence uses the Spring Modulith event registry; rate limiting via Bucket4j + Valkey. Integration design otherwise unchanged.
 
 > **VERIFY:** Meta's onboarding programmes, endpoints, permissions, pricing and policies change often. Everything here reflects the architect's knowledge as of mid-2026. It **must be re-validated against developers.facebook.com documentation at the start of Stage 4**, and any change brought back for approval. No unofficial APIs are used anywhere (CONFIRMED).
 
@@ -69,8 +69,8 @@ Security controls:
 | Step | Detail |
 |---|---|
 | Verification (GET) | `hub.mode=subscribe`, constant-time compare of `hub.verify_token` with the configured secret, echo `hub.challenge`. |
-| Signature (POST) | Compute HMAC-SHA256 of the **raw request body** with the app secret; constant-time compare with `X-Hub-Signature-256`. Reject with 401 and count metric. The body parser keeps the raw buffer for this route only. Body limit 1 MB. |
-| Persist then ACK | In one transaction: insert `webhook_events` (dedupe key = SHA-256 of `entry.id` + change field + message/status ID, or of the raw body if none) and an outbox row. Return **200 within < 500 ms**. Heavy work never happens inline. |
+| Signature (POST) | Compute HMAC-SHA256 of the **raw request body** with the app secret; constant-time compare with `X-Hub-Signature-256`. Reject with 401 and count metric. The controller receives the raw body as `byte[]` and verifies it before any JSON parsing (Spring `@RequestBody byte[]`; `MessageDigest.isEqual` for comparison). Body limit 1 MB. |
+| Persist then ACK | In one transaction: insert `webhook_events` (dedupe key = SHA-256 of `entry.id` + change field + message/status ID, or of the raw body if none) and publish `WebhookReceived` to the Spring Modulith event publication registry (transactional outbox, 09). Return **200 within < 500 ms**. Heavy work never happens inline. |
 | Idempotency | `UNIQUE(provider, dedupe_key)` on webhook events. `UNIQUE(tenant_id, provider_message_id)` on messages. Status events are deduped on `(message_id, status)` and are monotonic (`read` never downgrades to `delivered`). Meta can re-deliver for an extended period after failures (VERIFY duration), so dedupe records are kept ≥ 30 days. |
 | Ordering | Webhooks can arrive out of order. Messages are ordered by Meta `timestamp`, and statuses are applied via a state precedence rule. |
 | Replay protection | Signature + dedupe. Events with timestamps older than 7 days are stored but not acted on (no AI reply to stale messages). |
@@ -90,7 +90,7 @@ Event types handled (MVP): `messages` (text, image, audio, video, document, stic
   4. Conversation ownership rule (AI may not send if owner ≠ AI).
   5. Per-number throughput and per-customer rate limits.
 - Idempotency: every outbound message row has `idempotency_key` (e.g. `ai:{ai_run_id}`, `wf:{step_execution_id}`, `ui:{client-generated uuid}`). The send job checks whether `provider_message_id` is already set before calling Meta. On an ambiguous timeout the job **does not blindly retry**: it marks the message `unknown` and reconciles when the status webhook arrives. Any retry is logged.
-- Rate limiting: Meta enforces per-number throughput (default tens of messages/second — VERIFY) and messaging-limit tiers for business-initiated conversations. A Redis token bucket per `phone_number_id` sits in front of the send worker. 429 responses and throttling error codes are retried with backoff.
+- Rate limiting: Meta enforces per-number throughput (default tens of messages/second — VERIFY) and messaging-limit tiers for business-initiated conversations. A Bucket4j token bucket in Valkey per `phone_number_id` sits in front of the send worker. 429 responses and throttling error codes are retried with backoff.
 - Media: inbound media is downloaded by `media.download` job (GET media URL with token, URL is short-lived — VERIFY), size-checked, scanned, stored under the tenant prefix. Fetches are allowed **only** to Meta CDN hosts returned by the Graph API (SSRF guard).
 
 ## 7. Templates

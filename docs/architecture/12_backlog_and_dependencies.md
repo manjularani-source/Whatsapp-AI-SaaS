@@ -1,6 +1,6 @@
 # 12 — Implementation Backlog, Dependency Plan and Test Strategy
 
-Stage 0 deliverable · Status: **Draft for owner review** · Priority: **P0** = MVP must-have, **P1** = MVP should-have, **P2** = post-MVP
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): Stage 1 plan, acceptance criteria and test tooling restated for Spring Boot + Next.js. Later-stage backlog items are technology-neutral and unchanged except where noted. · Priority: **P0** = MVP must-have, **P1** = MVP should-have, **P2** = post-MVP
 
 ## 1. Stage dependency graph
 
@@ -28,20 +28,46 @@ flowchart LR
 
 ## 2. Backlog by stage
 
-### Stage 1 — Foundation
+### Stage 1 — Repository and engineering foundation (Spring Boot + Next.js)
+
+**Prerequisites:** Stage 0 approved; D-01, D-04, D-13, D-19, D-20, D-26, D-27, D-28 approved; exact versions pinned after re-checking every VERIFY item in [02 §6.2](02_system_architecture.md). Local tools (JDK, Node/pnpm, Docker) are installed by the owner, or by Claude only with explicit approval.
+
 | ID | Item | P | Depends |
 |---|---|---|---|
-| F-01 | Monorepo (pnpm + Turborepo), apps/web, apps/api, apps/worker, packages/* skeleton | P0 | D-01, D-04 |
-| F-02 | TS strict config, ESLint (incl. module-boundary and "no raw db pool" rules), Prettier | P0 | F-01 |
-| F-03 | Docker Compose: Postgres+pgvector, Redis, MinIO, Mailpit | P0 | F-01 |
-| F-04 | Drizzle + SQL migration runner; `app_migrator` / `app_runtime` roles; baseline migration | P0 | F-03 |
-| F-05 | Config validation (Zod), `.env.example` placeholders only | P0 | F-01 |
-| F-06 | pino logging + redaction + correlation IDs; problem+json error filter | P0 | F-01 |
-| F-07 | Health endpoints (live/ready) | P0 | F-04 |
-| F-08 | Outbox table + relay + BullMQ wiring + sample job | P0 | F-04 |
-| F-09 | Vitest + Testcontainers setup; baseline tests | P0 | F-04 |
-| F-10 | GitHub Actions CI: install, lint, typecheck, test, build, gitleaks, audit | P0 | F-09 |
-| F-11 | README local setup; PROJECT_STATUS update | P0 | all |
+| F-01 | Repository skeleton per [02 §7](02_system_architecture.md): `backend/` (Maven parent + `app` module, `mvnw`), `web/` (Next.js 16, TS strict), `contracts/` (openapi + `@contracts/api` package), `infra/`, `scripts/`, `pnpm-workspace.yaml`, `.editorconfig`, `renovate.json` | P0 | D-01, D-04, D-20 |
+| F-02 | Backend build quality: Spotless (format), SpotBugs + Find Security Bugs (or Error Prone), Maven Enforcer (Java version, dependency convergence, banned deps), license plugin report | P0 | F-01 |
+| F-03 | Web build quality: ESLint, Prettier, `tsc --noEmit`, Vitest (web unit tests only) | P0 | F-01 |
+| F-04 | `infra/docker/compose.yaml`: PostgreSQL 16 + pgvector, Valkey, S3 emulator, Mailpit, ClamAV; `scripts/dev-up` (sh + ps1) | P0 | F-01, D-28 |
+| F-05 | Spring Boot app with profiles `api` and `worker`; virtual threads on; `@ConfigurationProperties` + `@Validated` config; `.env.example` placeholders only | P0 | F-01 |
+| F-06 | Flyway baseline: DB roles (`app_migrator`, `app_runtime`, `app_platform`, `app_routing`), `app` schema helper functions (`current_tenant_id()` etc.), one sample tenant table with `FORCE RLS` + policy, `event_publication` and `scheduled_tasks` DDL, `job_dead_letters`; migrate job/CLI separate from app startup | P0 | F-04 |
+| F-07 | Tenant-context foundation (no auth yet): `TenantContext` (ScopedValue), `TenantAwareJpaTransactionManager`, `CurrentTenantIdentifierResolver`, StatementInspector guard (tests), ArchUnit rules (04 §4.3) | P0 | F-06 |
+| F-08 | Spring Modulith setup: module packages (empty), `ApplicationModules.verify()` test, documentation generation (module canvas) | P0 | F-05 |
+| F-09 | Event/job skeleton: sample event → after-commit listener → `scheduleIfNotExists` → worker execution; JSON task-data serializer; failure handler with backoff → `job_dead_letters`; resubmission recurring task (09) | P0 | F-06, F-08 |
+| F-10 | Observability: Logback JSON with masking, correlation-ID filter, Micrometer, Actuator (health liveness/readiness public; others on management port), OpenTelemetry agent wiring (exporter off by default) | P0 | F-05 |
+| F-11 | Error handling: global `ProblemDetail` handler; no stack traces in responses | P0 | F-05 |
+| F-12 | Security baseline (no login yet): Spring Security with three filter chains (05 §1.3) in deny-all form, CSRF SPA configuration, security headers, `@PublicEndpoint` + route-coverage test | P0 | F-05 |
+| F-13 | Contract pipeline: springdoc; `OpenApiContractExportTest` → `contracts/openapi/openapi.json`; openapi-typescript + openapi-fetch → `@contracts/api`; drift checks; oasdiff (08 §1.1) | P0 | F-05 |
+| F-14 | Web skeleton: Next.js App Router, `/api` rewrite to backend, typed client wrapper (CSRF header, problem+json), a status page calling the backend health/info endpoint through the generated client | P0 | F-13 |
+| F-15 | Testing setup: JUnit 5, AssertJ, Testcontainers (Postgres+pgvector, Valkey, S3 emulator, ClamAV) with reusable containers; WireMock; baseline tests | P0 | F-06 |
+| F-16 | GitHub Actions: `backend.yml` (`./mvnw -B verify`), `web.yml`, `contracts.yml`, `security.yml` (gitleaks, dependency + licence checks); path filters; caching; actions pinned by SHA | P0 | F-02, F-03, F-13, F-15 |
+| F-17 | Container build definitions (backend Jib or Dockerfile on Temurin JRE with container memory flags; web Dockerfile). Images built in CI only; **no registry push or deploy** | P1 | F-16 |
+| F-18 | README (local setup on Windows and macOS/Linux), `docs/decisions/` ADRs for approved decisions, PROJECT_STATUS update, Stage 1 completion report | P0 | all |
+
+**Stage 1 acceptance criteria**
+
+| # | Criterion | Evidence |
+|---|---|---|
+| AC1-1 | Clean clone builds: `./mvnw -B verify` passes (format, static analysis, unit, Modulith verification, ArchUnit, integration tests) | CI log + local log |
+| AC1-2 | `pnpm install --frozen-lockfile && pnpm -r lint typecheck test build` passes for `web` and `contracts/typescript` | CI log |
+| AC1-3 | Flyway migrates an empty database from scratch in CI. As `app_runtime` with no tenant context, the sample tenant table returns 0 rows, and an insert is rejected | Integration test output |
+| AC1-4 | Transaction context test: within a transaction, `current_setting('app.tenant_id')` equals the bound tenant; after commit, a pool-of-1 connection shows no tenant; `REQUIRES_NEW` re-applies context | Integration test output |
+| AC1-5 | Event → job → execution works end to end; a forced failure retries with backoff and lands in `job_dead_letters` after max attempts; a duplicate event produces one task | Integration test output |
+| AC1-6 | `docker compose up` plus the backend (`api` and `worker` profiles) plus `pnpm dev`: liveness and readiness probes UP; the web status page renders data fetched through the generated client | Screenshot/log by Claude + owner check |
+| AC1-7 | Contract drift checks: changing a DTO without regenerating fails CI; regenerating passes | CI run evidence |
+| AC1-8 | Logs are JSON with a correlation ID; a test proves that configured secret fields are masked | Test output |
+| AC1-9 | Security baseline: every endpoint except health/info returns 401/403; the route-coverage test passes; CSRF required on POST | Test output |
+| AC1-10 | No secrets in repo (gitleaks clean); `.env.example` has placeholders only; licence report shows no disallowed licences (GPL/AGPL linked into our code) | CI output |
+| AC1-11 | No business features implemented (no auth flows, tenants, WhatsApp, AI) | Diff review |
 
 ### Stage 2 — Auth, RBAC, tenancy, RLS
 | ID | Item | P |
@@ -50,7 +76,7 @@ flowchart LR
 | A-02 | Login/logout, session cookie, CSRF, rate limiting, lockout | P0 |
 | A-03 | TOTP MFA (mandatory for platform admins) | P0 |
 | A-04 | tenants, memberships, roles, permissions seed; `create_tenant_with_owner()` | P0 |
-| A-05 | `withTenant` DB context, RLS helper functions, policies on all tenant tables, catalogue test | P0 |
+| A-05 | Tenant context for authenticated requests (`TenantMembershipFilter` → `TenantContext` → `TenantAwareJpaTransactionManager` from Stage 1), `@TenantId` on all tenant entities, RLS policies on all tenant tables, catalogue test | P0 |
 | A-06 | Permission guard + route-coverage test; tenant switch | P0 |
 | A-07 | Audit log (append-only) | P0 |
 | A-08 | Tenant A/B fixtures with canaries; cross-tenant negative test suite (04 §11 rows applicable now) | P0 |
@@ -72,7 +98,7 @@ flowchart LR
 | ID | Item | P |
 |---|---|---|
 | W-01 | MetaCloudApiAdapter interface + fake | P0 |
-| W-02 | Webhook endpoint: verify, HMAC, persist+outbox, dedupe | P0 |
+| W-02 | Webhook endpoint: verify, HMAC, persist + event publication (outbox), dedupe | P0 |
 | W-03 | Tenant routing function; unroutable handling | P0 |
 | W-04 | Inbound normalisation → customers, identities, conversations, messages | P0 |
 | W-05 | Embedded Signup flow + token envelope encryption | P0 (manual-token fallback P1, D-08) |
@@ -179,14 +205,14 @@ QA report, ZAP baseline, cross-tenant pen-test suite, k6 load tests (webhook bur
 
 | Level | Tooling | Scope | Gate |
 |---|---|---|---|
-| Static | tsc strict, ESLint, boundary rules, gitleaks | All code | Every PR |
-| Unit | Vitest | Domain logic, policy gate, state machines, prompt builder, parsers | Every PR; coverage ≥ 80 % on domain packages |
-| Integration | Vitest + Testcontainers (Postgres+pgvector, Redis, MinIO) | Repositories under RLS as `app_runtime`, jobs, outbox, webhooks with recorded payloads | Every PR |
+| Static | Backend: javac, Spotless, SpotBugs/Find Security Bugs, Maven Enforcer, ArchUnit, Spring Modulith `verify()`. Web: `tsc --noEmit`, ESLint. Both: gitleaks, dependency + licence checks | All code | Every PR |
+| Unit | JUnit 5 + AssertJ (backend); Vitest (web components/utilities) | Domain logic, policy gate, state machines, prompt builder, parsers | Every PR; JaCoCo line coverage ≥ 80 % on domain packages |
+| Integration | JUnit 5 + Spring Boot Test + Testcontainers (PostgreSQL+pgvector, Valkey, S3 emulator, ClamAV), Modulith module tests, WireMock | Repositories under RLS as `app_runtime`, transaction context, event → job pipeline, webhooks with recorded payloads, OpenAPI export | Every PR |
 | Security (tenant isolation) | Dedicated suite + catalogue checks + canaries | 04 §11 matrix | Every PR from Stage 2; failures block merge |
-| Contract | Recorded synthetic Meta/Razorpay payloads; adapter fakes | Provider adapters | Every PR |
+| Contract | Recorded synthetic Meta/Razorpay payloads with WireMock; adapter fakes; OpenAPI drift + oasdiff; generated TS client type-check against `web` | Provider adapters; API ↔ web contract | Every PR |
 | AI evaluation | Fake provider (deterministic) in CI; live eval manual/scheduled with budget cap | Behaviour, grounding, escalation, injection, cross-tenant | CI (fake) + stage exit (live) |
 | E2E | Playwright | Onboarding, inbox reply, takeover, KB upload, checkout (test mode) | Nightly + stage exit |
-| Load / resilience | k6, fault injection (kill worker, Redis down) | Webhook burst, send throughput, queue recovery | Stage 11 |
+| Load / resilience | k6, fault injection (kill worker mid-task, Valkey down, DB failover) | Webhook burst, send throughput, job lag and recovery | Stage 11 |
 | DAST | OWASP ZAP baseline | Staging | Stage 11 |
 | Restore | Scripted restore to scratch DB + checks | Backups | Stage 11, then quarterly |
 

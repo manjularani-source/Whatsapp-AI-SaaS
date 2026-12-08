@@ -1,6 +1,6 @@
 # 13 — Integration Dependency Checklist and Billing Design
 
-Stage 0 deliverable · Status: **Draft for owner review**
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): secret names and billing implementation notes for Spring Boot; ClamAV and Valkey added. Integration requirements unchanged.
 
 ## 1. Integration dependency checklist
 
@@ -12,15 +12,16 @@ Owner actions are external and may involve verification, contracts or costs. **N
 | 2 | **OpenAI** | Organisation + project, billing, usage limits/alerts, data controls review (ZDR optional) | Stage 5 | `OPENAI_API_KEY` (project-scoped), `OPENAI_PROJECT_ID` | Separate from Claude subscription (playbook §10) |
 | 3 | **Razorpay** | Merchant account (test mode first), KYC, webhook configuration, recurring-payments enablement if D-12 = Subscriptions | Stage 9 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` | Live mode only with approval |
 | 4 | **Email** | Provider account; domain SPF/DKIM/DMARC | Stage 2 (local uses Mailpit) | `EMAIL_API_KEY`, `EMAIL_FROM` | |
-| 5 | **Object storage** | Bucket per environment, private, versioning, lifecycle | Staging (local uses MinIO) | `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET` | |
+| 5 | **Object storage** | Bucket per environment, private, versioning, lifecycle | Staging (local uses an S3 emulator, D-28) | `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET` | |
 | 6 | **Monitoring** | Sentry/Grafana accounts; scrubbing rules | Staging | `SENTRY_DSN`, `OTEL_EXPORTER_*` | |
+| 6b | **ClamAV** | None (open source, self-hosted container); signature updates via freshclam (outbound to ClamAV mirrors) | Stage 1 (local), Stage 6 (functional) | — | GPL-2.0 separate process, not linked |
 | 7 | **CAPTCHA** | Turnstile/hCaptcha site | Stage 2 | `CAPTCHA_SECRET` | Free tiers |
 | 8 | **Hosting** | Account per D-14, billing alerts | Staging | Cloud credentials via OIDC from GitHub Actions | Approval before any resource |
 | 9 | **Domain/DNS** | Domain, DNS provider | Staging | — | |
 | 10 | **GitHub** | Branch protection, required reviews, secret scanning + push protection, environments with required approval for production | Stage 1 | — | |
 | 11 | **Legal** | Counsel for privacy notice, terms, DPA, consent wording, children's data, GST invoicing | Before real data | — | |
 
-Platform-internal secrets: `SESSION_SECRET` (if used for signing), `TOKEN_ENCRYPTION_MASTER_KEY` (or `KMS_KEY_ID` on AWS), `DATABASE_URL_RUNTIME`, `DATABASE_URL_MIGRATOR`, `DATABASE_URL_PLATFORM`, `REDIS_URL`.
+Platform-internal configuration (names only; bound via Spring `@ConfigurationProperties`, values from the environment/secret store): `TOKEN_ENCRYPTION_MASTER_KEY` (or `KMS_KEY_ID` on AWS); `DB_RUNTIME_URL` / `DB_RUNTIME_USERNAME` / `DB_RUNTIME_PASSWORD`; `DB_PLATFORM_URL` / `DB_PLATFORM_USERNAME` / `DB_PLATFORM_PASSWORD`; `DB_MIGRATOR_URL` / `DB_MIGRATOR_USERNAME` / `DB_MIGRATOR_PASSWORD` (**CI/CD migrate job only, never given to the running app**); `VALKEY_URL`; `CLAMAV_HOST` / `CLAMAV_PORT`; `S3_*` above. No session-signing secret is needed: sessions are random tokens stored hashed (05 §1.1).
 
 ## 2. Billing design (FR-09)
 
@@ -60,6 +61,14 @@ stateDiagram-v2
 2. Client completes Checkout and posts `{razorpay_order_id, razorpay_payment_id, razorpay_signature}`. The server verifies HMAC-SHA256(`order_id|payment_id`, key_secret) and marks the payment `verified_client`. **This does not activate the subscription on its own** unless the server also fetches the payment from the Razorpay API and confirms `captured` with a matching amount and currency.
 3. Webhook `payment.captured` / `order.paid` with a valid `X-Razorpay-Signature` and a deduped event ID is authoritative. It transitions the subscription, issues the invoice and writes the audit log.
 4. A daily reconciliation job compares local payments with the Razorpay API for the last 7 days.
+
+### 2.3a Implementation notes (Spring Boot)
+
+- `RazorpayClient` adapter in module `billing` wraps the official `razorpay-java` SDK (or plain `RestClient` calls if the SDK lags; VERIFY licence and maintenance), with Resilience4j timeouts.
+- Signature checks use `javax.crypto.Mac` (`HmacSHA256`) and **constant-time comparison** (`MessageDigest.isEqual`). The webhook controller reads the **raw body bytes** before any JSON parsing.
+- The webhook controller persists `webhook_events` (provider `razorpay`, dedupe on the event ID header — VERIFY header name) and publishes `PaymentWebhookReceived` in one transaction. Processing runs in the `billing-webhook` task (09 §3), and reconciliation in the daily `billing-reconcile` task.
+- Amounts are `long` paise; plan prices come only from `plans`/`plan_limits`.
+- The subscription state machine is plain domain code with explicit transition methods and tests for every edge in §2.2. Spring Statemachine is not needed.
 
 ### 2.4 Metering and quotas
 

@@ -1,20 +1,20 @@
 # 02 — System Architecture
 
-Stage 0 deliverable · Status: **Draft for owner review**
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): rewritten for **Option B, Spring Boot + Java backend with Next.js + TypeScript dashboard**. The owner selected Option B. **D-01 is pending formal owner approval** ([14_decision_register.md](14_decision_register.md)). The NestJS evaluation is preserved in [15_backend_framework_comparison.md](15_backend_framework_comparison.md).
 
 ## 1. Architectural style
 
-**RECOMMENDATION:** a **modular monolith** in TypeScript, deployed as three processes from one codebase, as the BRD (§9) and playbook (§2) suggest:
+**RECOMMENDATION:** a **modular monolith**: one Spring Boot application, built once, run as two process roles (Spring profiles), plus a separate Next.js dashboard.
 
 | Process | Technology | Responsibility |
 |---|---|---|
-| `web` | Next.js (App Router) + React + TypeScript | Dashboard UI only. No business logic and no secrets; calls `api`. |
-| `api` | NestJS on Node.js LTS | REST API, auth, webhooks (Meta, Razorpay), real-time push to dashboard. Webhooks are verified, persisted and acknowledged, then handed to queues. |
-| `worker` | NestJS standalone application (same modules as `api`) | All asynchronous work: inbound processing, AI, sending, document ingestion, workflows, billing reconciliation, retention, rollups. |
+| `web` | Next.js (App Router) + React + TypeScript | Dashboard UI only. No business logic and no secrets. Calls the API through the generated TypeScript client (`contracts/`). |
+| `api` (profile `api`) | Spring Boot on Java LTS | REST API, Spring Security, webhooks (Meta, Razorpay), SSE realtime push. Webhooks are verified, persisted and acknowledged; work is handed off through the event/job pipeline ([09](09_background_jobs.md)). Schedules jobs but **does not execute** them. |
+| `worker` (profile `worker`) | Same Spring Boot artifact | Executes db-scheduler tasks: inbound processing, AI, sending, document ingestion, workflows, billing reconciliation, retention, rollups. Runs event-publication resubmission. |
 
-Shared infrastructure: **PostgreSQL 16+ with pgvector**, **Redis-compatible store** (queues, rate limits, pub/sub, short-lived cache), **S3-compatible object storage**, transactional email provider, error/trace monitoring.
+Shared infrastructure: **PostgreSQL 16+ with pgvector** (data, RLS, job store, event publication registry), **Valkey** (Redis-compatible; rate limits, SSE pub/sub, short-lived cache; **not** a job store), **S3-compatible object storage**, **ClamAV** (malware scanning), transactional email, error/trace monitoring.
 
-Microservices are not justified at the MVP scale (AS-03). Module boundaries are enforced in code (lint rules on imports), so a module such as `knowledge` or `assistant` can be extracted later if needed.
+Microservices are not justified at MVP scale (AS-03). Module boundaries are enforced with **Spring Modulith** (`ApplicationModules.verify()` in tests), so a module such as `knowledge` can be extracted later if needed.
 
 ## 2. System context
 
@@ -52,125 +52,181 @@ flowchart LR
 ```mermaid
 flowchart TB
     subgraph Browser
-      WEB[Next.js dashboard]
+      WEB[Next.js dashboard\n+ generated TS API client]
     end
     subgraph Platform
       direction TB
-      subgraph API[api process - NestJS]
+      subgraph API[Spring Boot - profile api]
+        SEC[Spring Security filter chains]
         HTTP[REST controllers /api/v1]
         WH[Webhook controllers\n/webhooks/meta, /webhooks/razorpay]
-        RT[Realtime gateway - SSE]
-        MODS[Domain modules]
+        RT[SSE endpoint]
+        MODS[Modulith application modules]
+        EVT[Event publication registry\noutbox]
       end
-      subgraph WRK[worker process - NestJS]
-        Q[Queue consumers]
-        SCHED[Scheduler - repeatable jobs]
-        MODS2[Same domain modules]
+      subgraph WRK[Spring Boot - profile worker]
+        DBS[db-scheduler executors]
+        MODS2[Same application modules]
+        RESUB[Incomplete-publication resubmission]
       end
-      PG[(PostgreSQL + pgvector\nRLS enforced)]
-      RD[(Redis\nqueues, rate limits, pub/sub)]
+      PG[(PostgreSQL + pgvector\nRLS, scheduled_tasks, event_publication)]
+      VK[(Valkey\nrate limits, pub/sub, cache)]
       OBJ[(Object storage\nprivate bucket)]
+      AV[ClamAV clamd]
     end
-    WEB -- cookie session, same-site --> HTTP
-    WEB -- events --> RT
-    HTTP --> MODS --> PG
-    WH --> PG
-    WH -- enqueue via outbox --> RD
-    Q --> MODS2 --> PG
-    RD --> Q
+    WEB -- same-site cookie, /api via Next.js rewrite --> SEC --> HTTP --> MODS --> PG
+    WEB -- EventSource --> RT
+    WH --> MODS
+    MODS -- publish in same tx --> EVT --> PG
+    EVT -- after-commit listener schedules task --> PG
+    PG -- poll / lock-and-fetch --> DBS --> MODS2 --> PG
     MODS2 --> OBJ
-    MODS --> OBJ
-    MODS2 -- publish tenant-scoped events --> RD --> RT
+    MODS2 --> AV
+    MODS2 -- publish tenant-scoped events --> VK --> RT
 ```
 
-## 4. Module boundaries
+## 4. Module boundaries (Spring Modulith application modules)
 
-Each module owns its tables, exposes a service interface to other modules, and never reads another module's tables directly. External providers are reached only through **adapter interfaces** (ports & adapters).
+Each module is a top-level package under the base package (placeholder `<base>`, decision D-27). It exposes a public API (Spring beans in the module's root package and `@NamedInterface` packages) and keeps everything else in `internal` sub-packages. Modules talk to each other through public service interfaces or **application events**. A module never accesses another module's tables or repositories. External providers are reached only through **adapter interfaces** (ports & adapters) inside the owning module.
 
-| Module | Owns (tables) | Depends on | External adapter |
+| Module (package) | Owns (tables) | Depends on | External adapter |
 |---|---|---|---|
-| `platform-core` | db context, outbox, idempotency keys, feature flags, audit log | — | — |
-| `identity` | users, credentials, sessions, MFA, password resets, email verifications | platform-core | Email |
+| `shared` (Modulith shared module) | — (TenantContext, IDs, errors, permission constants) | — | — |
+| `platformcore` | idempotency keys, feature flags, audit log, job dead letters | shared | — |
+| `identity` | users, user sessions, MFA factors, password resets, email verifications | platformcore | Email |
 | `tenancy` | tenants, business profiles, memberships, invitations, roles/permissions, industry templates | identity | — |
-| `whatsapp` | WABAs, phone numbers, encrypted tokens, templates, webhook events | tenancy | **MetaCloudApiAdapter** |
+| `whatsapp` | WABAs, phone numbers, encrypted tokens, templates, webhook events | tenancy | **MetaCloudApiClient** |
 | `messaging` | conversations, messages, media, consents, conversation ownership | whatsapp, crm | Object storage |
-| `assistant` | AI configs, prompt versions, AI runs, eval cases | messaging, knowledge, metering | **LlmProvider** (OpenAI first) |
-| `knowledge` | collections, documents, versions, chunks/embeddings, quick facts | tenancy | **EmbeddingProvider**, object storage, malware scanner |
-| `inbox` | assignments, notes, tags, saved views (UI-facing API over messaging) | messaging, crm | — |
+| `assistant` | AI assistants, config versions, AI runs, eval cases | messaging, knowledge, metering | **LlmProvider** (OpenAI first) |
+| `knowledge` | collections, documents, versions, chunks/embeddings, quick facts | tenancy | **EmbeddingProvider**, object storage, **MalwareScanner** |
+| `inbox` | assignments, notes, tags (UI-facing API over messaging) | messaging, crm | — |
 | `crm` | customers, identities, leads, lead stages/fields, follow-ups, appointments | tenancy | — |
 | `workflows` | workflows, versions, executions, step executions | messaging, crm, metering | — |
-| `billing` | plans, subscriptions, invoices, payments, payment events | tenancy | **RazorpayAdapter** |
+| `billing` | plans, subscriptions, invoices, payments | tenancy | **RazorpayClient** |
 | `metering` | usage events, usage counters, quota checks | tenancy | — |
-| `analytics` | daily rollups | all (read via events) | — |
+| `analytics` | daily rollups | listens to events from other modules | — |
 | `notifications` | in-app notifications, email dispatch log | identity | Email |
-| `platform-admin` | support sessions, support tickets, platform settings | all (via services) | — |
+| `platformadmin` | support sessions, support tickets, platform settings (uses the separate `app_platform` DataSource) | public APIs of other modules | — |
 
-## 5. Backend framework: NestJS vs Spring Boot
+Infrastructure tables owned by frameworks: `event_publication` (Spring Modulith), `scheduled_tasks` (db-scheduler), `flyway_schema_history` (Flyway). All of them are created by Flyway migrations, so DDL never runs at application start.
 
-> **Superseded (8 Dec 2026):** at the owner's request, a deeper evaluation is in [15_backend_framework_comparison.md](15_backend_framework_comparison.md). Its PROPOSED recommendation for D-01 (Spring Boot) replaces the recommendation below. This section is kept unchanged for traceability. Stack-specific details elsewhere in this pack will be updated only after D-01 is approved.
+## 5. Backend framework decision
 
-The BRD names NestJS as preferred and Spring Boot as a permitted alternative. Decision **D-01**.
+The owner selected **Option B — Spring Boot** after reviewing [15_backend_framework_comparison.md](15_backend_framework_comparison.md) (weighted 85.1 vs 77.2 for NestJS). **D-01 remains PENDING OWNER APPROVAL.** The original short comparison that recommended NestJS is retained only in document 15 for traceability.
 
-| Criterion | NestJS (Node.js + TypeScript) | Spring Boot (Java/Kotlin) |
+## 6. Technology baseline (proposed; part of D-04)
+
+### 6.1 Stack
+
+| Concern | Choice | Notes |
 |---|---|---|
-| Language alignment | Same language as Next.js; shared DTO/validation types (`packages/shared`) | Two languages; types duplicated or generated from OpenAPI |
-| Modularity | Modules, DI, guards, interceptors fit a modular monolith | Excellent (Spring Modulith adds boundary verification) |
-| RLS integration | Explicit per-request transaction with `set_config`; straightforward with Drizzle/Kysely/pg | Mature (Hibernate + connection customizers); well-trodden |
-| Queues / workers | BullMQ (mature, Redis-based) | Spring Batch / JobRunr / Quartz; heavier |
-| AI / LLM SDKs | First-class official OpenAI and Anthropic TS SDKs; fast-moving ecosystem | Official Java SDKs exist; Spring AI available; ecosystem a step behind TS |
-| Meta / Razorpay SDKs | Plain HTTPS (Meta has no required SDK); Razorpay Node SDK | Razorpay Java SDK; plain HTTPS for Meta |
-| Document parsing | Adequate (pdf.js, mammoth, exceljs); weaker than Java for complex PDFs | Strong (Apache PDFBox, POI, Tika) |
-| Performance | Ample for IO-bound workload at MVP scale | Higher CPU throughput; more memory per instance |
-| Hosting cost | Lower memory footprint (~150–300 MB/instance) | Higher (~400–800 MB JVM), unless native images |
-| Hiring (India) | Large pool of TS/Node full-stack developers | Very large Java pool; often separate from frontend team |
-| Claude-assisted development | Single stack, one toolchain, one test runner | Two toolchains (Gradle + npm) |
+| Language / runtime | **Java 25 LTS** (Eclipse Temurin) | Java 21 LTS is the fallback if any library lags |
+| Framework | **Spring Boot 4.2.x** (Spring Framework 7, Spring Security 7, Hibernate ORM 7) | Fallback: Spring Boot 4.1.x if Spring Modulith 2.2 GA is not confirmed at Stage 1 |
+| Build | **Maven** (wrapper `mvnw`) for `backend/`; pnpm for `web/` and `contracts/typescript` | Maven chosen for founder familiarity; Gradle acceptable (D-04 sub-decision) |
+| Module boundaries | **Spring Modulith 2.2.x** (or 2.1.x with Boot 4.1) | `ApplicationModules.verify()`; module integration tests; event publication registry (JDBC) |
+| Persistence | Spring Data JPA (Hibernate 7) for aggregates; `JdbcClient` for search, analytics and read models | Hibernate `@TenantId` as second isolation layer ([04 §4.6](04_tenant_isolation_rls.md)); no `@ManyToOne` across aggregates |
+| Migrations | **Flyway** (SQL migrations incl. RLS, grants, functions) | Run as a separate deploy step with `app_migrator` |
+| Jobs | **db-scheduler** (`db-scheduler-spring-boot-4-starter`) + **Spring Modulith event publication registry** | Design in [09](09_background_jobs.md) |
+| Security | Spring Security 7: custom hashed-token `SecurityContextRepository`, CSRF (SPA cookie pattern), method security, Argon2 | Design in [05](05_auth_rbac.md) |
+| Rate limiting | Bucket4j with Valkey (Lettuce) backend | Login, public endpoints, per-tenant API, per-customer AI |
+| HTTP clients | Spring `RestClient` + Resilience4j (retry, circuit breaker) | Meta Graph, Razorpay, ClamAV over TCP |
+| AI | Official `openai-java` SDK behind `LlmProvider`/`EmbeddingProvider` ports | Spring AI not used for retrieval (own pipeline, own SQL) |
+| pgvector | `com.pgvector:pgvector` JDBC type + hand-written SQL via `JdbcClient` | Hybrid search SQL in [07 §9](07_ai_rag_architecture.md) |
+| Documents | Apache Tika (type detection, charset), PDFBox 3, Apache POI | Safety design in [07 §8](07_ai_rag_architecture.md) |
+| Payments | `razorpay-java` SDK (or direct REST via `RestClient`) | Webhook HMAC verified in our code |
+| Validation | Jakarta Bean Validation at API boundaries | Client-side validation in `web` is UX only |
+| API contract | **springdoc-openapi 3.x** → `contracts/openapi/openapi.json` → `openapi-typescript` + `openapi-fetch` | Pipeline in [08 §1.1](08_api_inventory.md) |
+| Realtime | SSE (`SseEmitter` on virtual threads), fan-out via Valkey pub/sub | Tenant-scoped channels chosen by server |
+| Concurrency | **Virtual threads** enabled (`spring.threads.virtual.enabled=true`) | Tenant context propagation rules in 04 §4 |
+| Logging / tracing | Logback JSON (logstash encoder) with masking; Micrometer; OpenTelemetry Java agent; Actuator | Correlation ID filter; redaction tests |
+| Testing | JUnit 5, AssertJ, Testcontainers (Postgres+pgvector, Valkey, S3 emulator, ClamAV), Spring Modulith tests, ArchUnit, WireMock; Playwright for web e2e | Strategy in [12 §4](12_backlog_and_dependencies.md) |
+| Code quality | Spotless (formatting), Error Prone or SpotBugs, ArchUnit; ESLint + Prettier for web | |
+| Frontend | Next.js 16.x, React, TypeScript strict, ESLint | UI only; App Router; server components never hold secrets |
 
-**RECOMMENDATION: NestJS.** It matches the BRD's preferred option. One language across web, API and worker lowers cost and complexity. The workload is IO-bound (webhooks, LLM calls). The TS LLM ecosystem is the most current. Weaker document parsing is handled by isolating parsers in the worker, with Apache Tika (a container) as a later option if extraction quality is insufficient.
+### 6.2 Version and licence verification (Step 3.7)
 
-## 6. Key technology choices (all subject to approval)
+Checked on **8 Dec 2026** with web searches against official sites and Maven Central listings where available. "Verified" means an official or primary source was found. "VERIFY" means it was not confirmed, or sources conflicted, and must be re-checked at the start of Stage 1, when exact patch versions are pinned through the Spring Boot BOM and Renovate.
 
-| Concern | Recommendation | Alternatives considered | Decision |
-|---|---|---|---|
-| ORM / query layer | **Drizzle ORM** (SQL-first, typed, pgvector support, explicit transactions) with **reviewed SQL migrations** (drizzle-kit generate + hand-written RLS SQL) | Prisma (RLS needs per-query transaction extensions; awkward); TypeORM (weaker typing); Kysely (good, more manual) | D-04 |
-| Queue | **BullMQ on Redis** + transactional **outbox** table in Postgres | pg-boss (no Redis, lower throughput, fewer tools); SQS (AWS lock-in) | D-13 |
-| Real-time inbox | **Server-Sent Events** from `api`, fan-out via Redis pub/sub on tenant-scoped channels | WebSockets/Socket.IO (bidirectional not needed) | in D-04 bundle |
-| Validation | **Zod** schemas in `packages/shared`, used by both web and api | class-validator | in D-04 bundle |
-| API docs | OpenAPI 3.1 generated from NestJS + Zod | Hand-written spec | in D-04 bundle |
-| Testing | Vitest (unit), Testcontainers Postgres+pgvector & Redis (integration), Playwright (e2e), k6 (load) | Jest | in D-04 bundle |
-| Monorepo | **pnpm workspaces + Turborepo** | Nx | in D-04 bundle |
-| Logging | pino JSON logs with redaction paths, correlation IDs, OpenTelemetry traces | winston | in D-04 bundle |
+| Component | Proposed line | Evidence found | Status | Licence |
+|---|---|---|---|---|
+| Java | 25 LTS (fallback 21 LTS) | Java 25 is the current LTS (Sept 2025) | Known; **VERIFY** Boot 4.2 support matrix | GPLv2+CE (Temurin) |
+| Spring Boot | **4.2.x** | 4.2.0 released Nov 2026, OSS support to 31 Dec 2027; 4.1.3 latest 4.1 patch, OSS to 31 Jul 2027; 4.0 OSS ends 31 Dec 2026; 3.5 OSS ended 30 Jun 2026 (secondary EOL trackers) | **VERIFY** on spring.io (dates from secondary sources) | Apache-2.0 |
+| Spring Security | 7.x (via Boot BOM) | 7.x reference docs include built-in multi-factor authentication (`FactorGrantedAuthority`, `@EnableMultiFactorAuthentication`), one-time-token login and `Argon2PasswordEncoder` | Verified (docs.spring.io) | Apache-2.0 |
+| Spring Modulith | **2.2.x** with Boot 4.2 (2.1.x with Boot 4.1) | 2.1 GA June 2026 (spring.io blog); 2.2 RC1 Oct 2026; a 2.2.0 artifact listing exists but no GA announcement was found | 2.1 verified; **2.2 GA VERIFY** | Apache-2.0 |
+| Hibernate ORM | 7.x (via Boot BOM) | Boot 4.1.0 ships Hibernate 7.4.x (forum report) | **VERIFY** exact line for Boot 4.2 | Apache-2.0 from Hibernate 7 (**VERIFY**; earlier versions LGPL-2.1) |
+| Flyway | via Boot BOM | Latest stable reported as 13.x (Nov 2026) or 12.x; sources conflict | **VERIFY**; confirm PostgreSQL support in OSS edition | Apache-2.0 (Community) |
+| db-scheduler | 16.x (`db-scheduler-spring-boot-4-starter`) | 16.12.0 on Maven Central; a dedicated Boot 4 starter exists | Version verified; **transaction participation VERIFY** (design in 09 does not depend on it) | Apache-2.0 |
+| springdoc-openapi | 3.x | 3.0.x targets Boot 4.0; 3.1.0 exists, reported to track Boot 4.1 | **VERIFY** line for Boot 4.2 | Apache-2.0 |
+| openai-java | 4.x | 4.49.0 on Maven Central; official docs show 4.41.0 | Verified (official SDK) | Apache-2.0 (**VERIFY**) |
+| Apache Tika | 3.3.x (stable) — 4.0 evaluated in Stage 6 | 4.0.0 released Aug 2026 (major, breaking: Markdown default handler); 3.3.2 Jul 2026 | Verified (Apache dist changelogs) | Apache-2.0 |
+| Apache PDFBox | 3.0.x | 3.0.8 announced Jul 2026 | Verified (pdfbox.apache.org) | Apache-2.0 |
+| Apache POI | 5.5.x (6.0 if released and compatible) | 5.5.1 (Nov 2025) listed on homepage; 6.0.0 appears in changelog (Oct 2026, requires JDK 17) but not confirmed on downloads | 5.5 verified; **6.0 VERIFY** | Apache-2.0 |
+| Testcontainers | 2.0.x | 2.0.5 listed on official site (JUnit 4 support dropped in 2.x) | Verified | MIT |
+| pgvector-java | latest | Not found in searches | **VERIFY** | MIT (**VERIFY**) |
+| Next.js | 16.x | 16.x current major; 16.2–16.5 releases in 2026 | Verified (nextjs.org blog) | MIT |
+| openapi-typescript / openapi-fetch | latest | Not checked | **VERIFY** | MIT (**VERIFY**) |
+| Bucket4j, Resilience4j, Lettuce, logstash-logback-encoder | via BOM / latest | Not checked | **VERIFY** | Apache-2.0 / Apache-2.0 / MIT (**VERIFY**) / Apache-2.0 |
+| BouncyCastle (needed by `Argon2PasswordEncoder`) | `bcprov-jdk18on` latest | Not checked | **VERIFY** | MIT-style (Bouncy Castle licence) |
+| TOTP library | e.g. `com.eatthepath:java-otp` | Not checked; Spring Security has no built-in TOTP | **VERIFY** (D-29) | MIT (**VERIFY**) |
+| ClamAV | 1.x container | Separate process (no linking) | **VERIFY** image and version | GPL-2.0 (not linked, so it does not affect our code licence) |
+| Valkey | 8.x (managed or container) | DO Managed Caching offers Valkey (11 §2) | **VERIFY** | BSD-3-Clause. Chosen over Redis 8, whose AGPL/RSAL/SSPL licensing needs review (D-28). |
+| S3 emulator for local/test | Adobe S3Mock or LocalStack | MinIO community-edition distribution changes reported in 2025 | **VERIFY** (D-28) | Apache-2.0 (S3Mock) |
+| JobRunr (not selected) | — | Transactional enqueue, rate limiting and priorities appear to be Pro (paid) features | Evaluated only | LGPL-3.0 (OSS) |
 
-## 7. Proposed repository structure
+Security note from verification: a 2026 advisory reported SQL injection in Spring AI's `PgVectorStore` filter handling (Tenable TRA-2026-36). This supports the decision **not** to use Spring AI's vector store and to keep retrieval SQL parameterised and in our code.
+
+## 7. Repository structure (proposed, D-20)
 
 ```
 /
-├─ apps/
-│  ├─ web/              # Next.js dashboard (UI only)
-│  ├─ api/              # NestJS HTTP + webhooks + SSE (bootstraps modules)
-│  └─ worker/           # NestJS standalone worker (bootstraps same modules)
-├─ packages/
-│  ├─ domain/           # NestJS domain modules (identity, tenancy, whatsapp, …)
-│  ├─ db/               # Drizzle schema, migrations (SQL), RLS policies, seed (synthetic only)
-│  ├─ shared/           # Zod schemas, DTO types, enums, permission constants
-│  ├─ adapters/         # meta-cloud-api, openai, razorpay, storage, email, scanner
-│  ├─ testing/          # fixtures (Tenant A / Tenant B), test helpers, recorded provider payloads
-│  └─ config/           # eslint, tsconfig, vitest presets
-├─ docs/
-│  ├─ WhatsApp_AI_SaaS_BRD.docx            # existing — kept as-is
-│  ├─ Claude_Code_Stagewise_Playbook.docx  # existing — kept as-is
-│  ├─ Stage_0_Architecture_Review.md
-│  ├─ architecture/   api/   decisions/   operations/
+├─ backend/                         # Spring Boot (Maven)
+│  ├─ pom.xml                       # parent: Java version, Spring Boot BOM, Modulith BOM, plugins
+│  ├─ mvnw, .mvn/
+│  ├─ app/                          # the single Spring Boot application (runs as profile api or worker)
+│  │  ├─ pom.xml
+│  │  └─ src/
+│  │     ├─ main/java/<base>/
+│  │     │  ├─ Application.java
+│  │     │  ├─ shared/              # TenantContext, ids, problem+json, permission constants
+│  │     │  ├─ platformcore/  identity/  tenancy/  whatsapp/  messaging/
+│  │     │  ├─ assistant/  knowledge/  inbox/  crm/  workflows/
+│  │     │  └─ billing/  metering/  analytics/  notifications/  platformadmin/
+│  │     │      (each: public API in root package, internal/ for implementation,
+│  │     │       internal/adapter/ for provider clients)
+│  │     ├─ main/resources/
+│  │     │  ├─ application.yaml, application-api.yaml, application-worker.yaml
+│  │     │  └─ db/migration/        # Flyway: V001__baseline.sql, V00x__rls_*.sql, ...
+│  │     └─ test/java/<base>/       # unit, module (Modulith) tests, isolation suite, ArchUnit,
+│  │                                # OpenApiContractExportTest (writes contracts/openapi/openapi.json)
+│  └─ config/                       # spotless, error-prone/spotbugs, license-plugin config
+├─ web/                             # Next.js 16 dashboard (pnpm)
+│  ├─ package.json, next.config.ts, tsconfig.json
+│  └─ src/ (app/, components/, lib/api/ → imports @contracts/api)
+├─ contracts/
+│  ├─ openapi/openapi.json          # generated from backend; committed; reviewed in PRs
+│  ├─ typescript/                   # pnpm package "@contracts/api": generated types + typed client
+│  └─ README.md                     # generation process and rules
 ├─ infra/
-│  ├─ docker/           # docker-compose for local (postgres+pgvector, redis, minio, mailpit)
-│  └─ deployment/       # IaC (only after hosting decision; no resources created without approval)
-├─ scripts/
-├─ .github/workflows/   # CI
-├─ .env.example         # placeholders only
-├─ README.md
-└─ PROJECT_STATUS.md
+│  ├─ docker/compose.yaml           # postgres+pgvector, valkey, s3 emulator, mailpit, clamav
+│  ├─ docker/backend.Dockerfile     # or Jib config in pom (decided in Stage 1)
+│  ├─ docker/web.Dockerfile
+│  └─ deployment/                   # IaC, written only after D-14; applied only with approval
+├─ docs/
+│  ├─ WhatsApp_AI_SaaS_BRD.docx, Claude_Code_Stagewise_Playbook.docx (unchanged)
+│  ├─ Stage_0_Architecture_Review.md
+│  ├─ architecture/  decisions/ (ADRs)  operations/ (runbooks)
+├─ scripts/                         # dev-up, generate-contracts, check-licences (sh + ps1)
+├─ .github/workflows/               # backend.yml, web.yml, contracts.yml, security.yml
+├─ pnpm-workspace.yaml              # web + contracts/typescript
+├─ .env.example                     # placeholders only
+├─ .editorconfig, renovate.json, README.md, PROJECT_STATUS.md
 ```
 
-Note: the playbook's example names `/docs/BRD.docx` and `/docs/CLAUDE_PLAYBOOK.docx`. The existing file names are kept, to preserve existing work; renaming is optional and only on request.
+Notes:
+
+- **One Spring Boot application, two runtime roles.** `api` and `worker` are profiles of the same jar, so there is one artifact and no code duplication. db-scheduler execution is enabled only in `worker`. HTTP is served only in `api`; the worker exposes only Actuator on an internal port.
+- A separate Maven module per application module was considered and rejected for MVP. Modulith verification gives the boundary enforcement without multi-module build overhead.
+- Existing doc file names are kept (preserve existing work).
 
 ## 8. Key sequence flows
 
@@ -180,30 +236,26 @@ Note: the playbook's example names `/docs/BRD.docx` and `/docs/CLAUDE_PLAYBOOK.d
 sequenceDiagram
     autonumber
     participant Meta as Meta Cloud API
-    participant API as api /webhooks/meta
+    participant API as api: WebhookController
     participant DB as PostgreSQL
-    participant Q as Redis/BullMQ
-    participant W as worker
+    participant L as api: after-commit listener
+    participant W as worker: db-scheduler
     participant LLM as LLM provider
     Meta->>API: POST webhook (X-Hub-Signature-256)
     API->>API: Verify HMAC over raw body (app secret), size limit
-    API->>DB: INSERT webhook_events ON CONFLICT DO NOTHING (dedupe key) + outbox row (same tx)
+    API->>DB: TX: INSERT webhook_events ON CONFLICT DO NOTHING + event_publication (WebhookReceived)
     API-->>Meta: 200 OK (target < 500 ms)
-    DB-->>Q: outbox relay enqueues webhook.process
-    Q->>W: webhook.process(event_id)
+    L->>DB: TX: scheduleIfNotExists(task webhook-process, id = webhookEventId); mark publication completed
+    W->>DB: poll/lock-and-fetch due executions
     W->>DB: resolve tenant via phone_number_id (security-definer fn)
-    W->>DB: BEGIN; set_config('app.tenant_id', T, true)
-    W->>DB: upsert customer, conversation; INSERT message (unique tenant_id+wamid)
-    W->>DB: COMMIT; publish inbox event (tenant channel)
-    W->>Q: enqueue ai.respond(conversation, debounce 3 s)
-    Q->>W: ai.respond
-    W->>DB: lock conversation; check ownership == AI and quotas
-    W->>DB: retrieve context + tenant-scoped vector search
-    W->>LLM: generate (structured output)
+    W->>DB: TX(tenant T): set_config at BEGIN; upsert customer, conversation; INSERT message (unique tenant_id+wamid)
+    W->>DB: same TX: publish MessageReceived → listener schedules ai-respond:{conversationId} at now+3 s
+    W->>DB: ai-respond: lock conversation; check owner == AI and quotas
+    W->>DB: retrieve context + tenant-scoped hybrid search
+    W->>LLM: generate (structured output) — outside DB transaction
     W->>W: policy checks (grounding, prohibited actions, escalation)
-    W->>DB: re-check ownership version; INSERT outbound message (idempotency key)
-    W->>Q: enqueue message.send
-    Q->>W: message.send → Meta API POST /{phone_number_id}/messages
+    W->>DB: TX: re-check owner_version FOR UPDATE; INSERT outbound message (idempotency key); publish → schedule message-send:{messageId}
+    W->>Meta: message-send → POST /{phone_number_id}/messages
     Meta-->>API: later: status webhooks (sent/delivered/read/failed)
 ```
 
@@ -214,27 +266,28 @@ sequenceDiagram
     participant Staff
     participant API
     participant DB
-    participant W as worker (ai.respond in flight)
-    Staff->>API: POST /conversations/{id}/takeover
-    API->>DB: UPDATE conversations SET owner='human', owner_version=owner_version+1 WHERE id AND tenant
-    API->>DB: cancel pending ai.respond jobs for conversation
+    participant W as worker (ai-respond in flight)
+    Staff->>API: POST /conversations/{id}/takeover (CSRF token, session)
+    API->>DB: TX: UPDATE conversations SET owner='human', owner_version=owner_version+1
+    API->>DB: same TX: cancel pending ai-respond:{conversationId} execution (if not picked)
     API-->>Staff: 200 (owner=human)
     W->>DB: before send: SELECT owner, owner_version FOR UPDATE
     DB-->>W: owner=human (version changed)
-    W->>W: discard AI draft, record ai_run.status='suppressed_takeover'
+    W->>W: discard AI draft, record ai_run.outcome='suppressed_takeover'
 ```
 
 ### 8.3 Embedded Signup and document ingestion
 
-See [06_whatsapp_integration.md](06_whatsapp_integration.md) §3 and [07_ai_rag_architecture.md](07_ai_rag_architecture.md) §8.
+See [06 §3](06_whatsapp_integration.md) and [07 §8](07_ai_rag_architecture.md).
 
 ## 9. Cross-cutting conventions
 
-- **IDs:** UUIDv7 (time-ordered) for all primary keys. No sequential IDs exposed.
-- **Time:** stored as `timestamptz` (UTC). Displayed and aggregated in the tenant timezone (default Asia/Kolkata).
-- **Money:** integer minor units (paise) plus ISO currency.
+- **IDs:** UUIDv7 (time-ordered), generated in Java (e.g. `java.util.UUID` with a v7 generator; Hibernate 7 `@UuidGenerator(style = VERSION_7)` — VERIFY). No sequential IDs exposed.
+- **Time:** `timestamptz` (UTC) ↔ `java.time.Instant`. Display and aggregation in the tenant timezone (default Asia/Kolkata) via `ZoneId`.
+- **Money:** `long` minor units (paise) + ISO currency. Never `double`.
 - **Soft delete:** only where business-required (documents, users). Hard purge by retention jobs.
-- **Errors:** RFC 9457 problem+json. Never echo internal errors or provider tokens.
-- **Correlation:** `x-request-id` propagated api → outbox → job → provider calls; logged everywhere.
-- **Config:** typed, validated at boot (Zod). Process fails fast on missing secrets.
+- **Errors:** RFC 9457 problem+json via Spring `ProblemDetail`. Never echo internal errors or provider tokens.
+- **Correlation:** `X-Request-Id` filter → MDC → event payload → db-scheduler task data → provider calls; logged everywhere.
+- **Config:** `@ConfigurationProperties` + `@Validated`; the application fails at startup on missing or invalid secrets.
+- **Transactions:** no network calls (LLM, Meta, Razorpay, S3) inside DB transactions. Pattern: read in TX → call provider outside TX → write in a new TX with version checks.
 - **Pilot tenants:** exist only as **seed configuration in non-production** and as normal tenants created through onboarding in production. No tenant names in code, routes, schema or branches.

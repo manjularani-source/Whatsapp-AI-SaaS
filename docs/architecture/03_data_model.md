@@ -1,6 +1,6 @@
 # 03 — Database Schema, ERD and Data Dictionary
 
-Stage 0 deliverable · Status: **Draft for owner review** · Database: PostgreSQL 16+ with `pgvector`, `pgcrypto`, `citext`, `pg_trgm`
+Stage 0 deliverable · Status: **Draft for owner review** · Database: PostgreSQL 16+ with `pgvector`, `pgcrypto`, `citext`, `pg_trgm` · Revision 2 (8 Dec 2026): Flyway, JPA mapping rules (§8), framework tables (`event_publication`, `scheduled_tasks`), `job_dead_letters`, `idempotency_keys`; `sessions` renamed `user_sessions`. Schema otherwise unchanged.
 
 ## 1. Schema design rules
 
@@ -23,7 +23,7 @@ erDiagram
     TENANTS ||--o{ TENANT_MEMBERSHIPS : has
     ROLES ||--o{ TENANT_MEMBERSHIPS : grants
     ROLES ||--o{ ROLE_PERMISSIONS : contains
-    USERS ||--o{ SESSIONS : has
+    USERS ||--o{ USER_SESSIONS : has
     USERS ||--o{ MFA_FACTORS : has
     TENANTS ||--|| BUSINESS_PROFILES : has
     TENANTS ||--o{ INVITATIONS : issues
@@ -199,7 +199,7 @@ Column lists are abbreviated to the important fields. "T" = tenant-owned with RL
 | Table | Scope | Key columns | Constraints / indexes | Retention / deletion |
 |---|---|---|---|---|
 | `users` | Platform | id, email (citext), password_hash (argon2id), status (active/locked/disabled), email_verified_at, is_platform_admin, last_login_at | UK(email) | Anonymised 30 d after account deletion request |
-| `sessions` | Platform | id, user_id, token_hash (SHA-256), active_tenant_id, ip_hash, user_agent, expires_at, revoked_at, mfa_verified | UK(token_hash), IX(user_id) | Purge 30 d after expiry |
+| `user_sessions` | Platform | id, user_id, token_hash (SHA-256), active_tenant_id, factors (e.g. PASSWORD, TOTP), ip_hash, user_agent, created_at, last_seen_at, idle_expires_at, absolute_expires_at, revoked_at | UK(token_hash), IX(user_id) | Purge 30 d after expiry |
 | `mfa_factors` | Platform | user_id, type (totp), secret_encrypted, recovery_codes_hash[] | | With user |
 | `password_resets`, `email_verifications` | Platform | user_id, token_hash, expires_at, used_at | UK(token_hash) | Purge 7 d |
 | `roles` | Platform | key (owner/manager/agent), name, is_system | PK(key) | Static |
@@ -284,7 +284,10 @@ Column lists are abbreviated to the important fields. "T" = tenant-owned with RL
 | `support_sessions` | Platform + T | id, tenant_id, admin_user_id, reason, scope (read_only), approved_by_tenant, started_at, expires_at, ended_at | | 3 years |
 | `support_tickets`, `support_ticket_comments` | T | tenant_id, subject, status, priority, created_by | | 3 years |
 | `notifications` | T | tenant_id, user_id, type, payload, read_at | | 90 days |
-| `outbox` | Platform | id, tenant_id, topic, payload, created_at, dispatched_at | IX(dispatched_at) WHERE null | Purge 7 d |
+| `event_publication` | Platform (framework-owned: Spring Modulith JDBC registry) | id, listener_id, event_type, serialized_event (**IDs only**), publication_date, completion_date, status / attempts (Modulith 2.x schema — VERIFY exact columns) | Created by Flyway, never by the app at startup | Completed rows purged/archived after 7 d |
+| `scheduled_tasks` | Platform (framework-owned: db-scheduler) | task_name, task_instance, task_data (bytes; **IDs only**), execution_time, picked, picked_by, last_success, last_failure, consecutive_failures, last_heartbeat, version, priority | PK(task_name, task_instance); IX(execution_time) — per db-scheduler's PostgreSQL DDL (VERIFY for 16.x) | One-time rows deleted on completion |
+| `job_dead_letters` | Platform | task_name, instance_id, tenant_id, task_data (IDs only), error_class, error_message (redacted), attempts, first/last_failed_at, status, resolved_by/at, resolution_note | IX(status, last_failed_at); IX(tenant_id) | 90 days |
+| `idempotency_keys` | T | tenant_id, user_id, key, request_hash, response_status, response_body (no secrets), expires_at | UK(tenant_id, user_id, key) | 24 h |
 
 ## 6. Vector storage notes
 
@@ -293,9 +296,24 @@ Column lists are abbreviated to the important fields. "T" = tenant-owned with RL
 - Filtered ANN recall: with many tenants, filtering after an approximate HNSW search can return too few rows. Mitigation: pgvector ≥ 0.8 iterative index scans (`hnsw.iterative_scan`) (VERIFY version on chosen host), or exact search (no index) for small tenants. At MVP scale (≤ ~1M chunks) both are acceptable. Re-evaluate the case for a separate vector store only past ~5M chunks (BRD §9).
 - Hybrid search: `search_tsv` uses the `simple` configuration (PostgreSQL has no Telugu stemmer), plus `pg_trgm` for romanised text.
 
-## 7. Migration approach
+## 7. Migration approach (Flyway)
 
-- Drizzle schema files generate SQL migrations. **RLS policies, grants, functions and triggers are hand-written SQL migrations**, reviewed in PRs.
-- Each migration is forward-only in production, with a documented down/recovery note (playbook §8).
-- CI runs migrations from scratch against Testcontainers Postgres, then runs RLS tests.
+- **Flyway SQL migrations** in `backend/app/src/main/resources/db/migration` (`V001__baseline.sql`, `V002__rls_helpers.sql`, …). Everything is written in reviewed SQL: tables, constraints, indexes, **RLS policies, grants, functions, triggers**, plus the framework tables (`event_publication`, `scheduled_tasks`).
+- Hibernate never creates or alters schema: `spring.jpa.hibernate.ddl-auto=validate` (startup fails if entities and schema disagree). `spring.modulith.events.jdbc.schema-initialization.enabled=false` (VERIFY property name) and db-scheduler table creation disabled.
+- Migrations run as a separate step with the `app_migrator` role (Flyway `spring.flyway.enabled=false` in the running app; a dedicated migrate job/CLI in CI/CD). The runtime role cannot run DDL.
+- Each migration is forward-only in production, with a documented down/recovery note (playbook §8). Expand/contract for zero-downtime changes.
+- CI runs migrations from scratch against Testcontainers PostgreSQL (pgvector image), then runs the RLS catalogue check and isolation suite.
+
+## 8. JPA mapping rules (Spring Data JPA / Hibernate 7)
+
+| Rule | Reason |
+|---|---|
+| Every tenant-owned entity has `@TenantId UUID tenantId` | Second isolation layer (04 §4.6) |
+| Aggregates reference other aggregates **by ID only** (`UUID customerId`), not `@ManyToOne` | Avoids lazy-loading surprises, N+1 queries and conflicts between `@TenantId` and composite FK columns. Composite FKs are enforced by the DB. |
+| Child collections inside an aggregate (e.g. workflow versions → steps as JSONB, document version → chunks managed by SQL) are kept small or handled by SQL | Chunks and messages are high-volume and use `JdbcClient` |
+| `@Version` optimistic locking on mutable aggregates (conversations, leads, subscriptions, workflows) | Concurrent staff edits (Stage 7) |
+| JSONB columns mapped with Hibernate's JSON support (`@JdbcTypeCode(SqlTypes.JSON)`) to Java records | Typed `content`, `fields`, `definition` |
+| `vector` columns not mapped in JPA; read/written via `JdbcClient` + `com.pgvector.PGvector` | Hybrid search is native SQL anyway |
+| `ddl-auto=validate`; no second-level/query cache for tenant entities | Schema owned by Flyway; no cache tenancy risk |
+| Enum-like columns as `text` + CHECK, mapped with `@Enumerated(EnumType.STRING)` | Matches §1 rule 6 |
 - Seed data: platform roles, permissions, plans (placeholder quotas), industry templates. Pilot tenants are seeded **only** in dev/staging, as synthetic fixtures loaded by a script. They are never referenced in code.

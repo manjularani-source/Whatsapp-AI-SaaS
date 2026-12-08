@@ -1,6 +1,6 @@
 # 11 — Deployment Architecture and Infrastructure Cost Assumptions
 
-Stage 0 deliverable · Status: **Draft for owner review**
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): container sizing for Spring Boot (JVM) and a ClamAV container added; costs recalculated (§6). Hosting recommendation unchanged.
 
 > Nothing here has been provisioned. **No cloud resources will be created and no charges incurred without explicit owner approval** (CONFIRMED rule). All prices are **approximate public list prices as remembered by the architect (mid-2026), in USD, excluding taxes. VERIFY against the providers' pricing pages before any decision.** Conversion assumption: ₹86 / US$.
 
@@ -8,7 +8,7 @@ Stage 0 deliverable · Status: **Draft for owner review**
 
 | Environment | Purpose | Hosting | Data |
 |---|---|---|---|
-| Local | Development | Docker Compose: Postgres 16 + pgvector, Redis/Valkey, MinIO (S3), Mailpit (email) | Synthetic only |
+| Local | Development | Docker Compose (`infra/docker/compose.yaml`): PostgreSQL 16 + pgvector, Valkey, S3 emulator (S3Mock/LocalStack — D-28), Mailpit (email), ClamAV. Backend runs from the IDE or `./mvnw spring-boot:run` with profile `api` and/or `worker`; web with `pnpm dev`. | Synthetic only |
 | CI | Tests on every PR | GitHub Actions + Testcontainers | Ephemeral synthetic |
 | Staging | Integration with Meta test assets, Razorpay test mode, OpenAI test key | Smallest cloud tier | Synthetic + pilot test numbers |
 | Production | Live tenants | Per D-14 | Real (only after legal review) |
@@ -17,14 +17,14 @@ Stage 0 deliverable · Status: **Draft for owner review**
 
 | Criterion | **DigitalOcean (BLR1, Bengaluru)** | **AWS (ap-south-1 Mumbai / ap-south-2 Hyderabad)** |
 |---|---|---|
-| Services | App Platform (containers), Managed PostgreSQL (pgvector supported — VERIFY), Managed Valkey/Redis, Spaces (S3-compatible) | ECS Fargate, RDS PostgreSQL (pgvector), ElastiCache, S3, KMS, Secrets Manager, SES, CloudWatch, WAF |
+| Services | App Platform (containers), Managed PostgreSQL (pgvector supported — VERIFY), Managed Valkey, Spaces (S3-compatible) | ECS Fargate, RDS PostgreSQL (pgvector), ElastiCache, S3, KMS, Secrets Manager, SES, CloudWatch, WAF |
 | Secrets / key mgmt | App-level encrypted env vars; **no managed KMS**. Envelope master key lives in env/secret store | **KMS + Secrets Manager**: master key never leaves KMS; strongest for Meta tokens |
 | Operational complexity | Low; good fit for a small team | Higher (VPC, IAM, NAT, IaC needed) |
-| Monthly cost (prod MVP) | ~US$130–260 | ~US$260–420 |
+| Monthly cost (prod MVP, excl. staging) | ~US$220–370 | ~US$320–480 |
 | Scale headroom | Adequate to hundreds of tenants | Effectively unlimited |
 | Lock-in | Low (containers + Postgres + S3 API) | Medium if KMS/SES/SQS-specific services are used (kept behind adapters) |
 
-**RECOMMENDATION:** **DigitalOcean BLR1 for pilot and early MVP**, because of cost and operational simplicity, with every component containerised and provider-neutral (Postgres, Redis, S3 API) so moving to AWS later is a redeploy rather than a rewrite. Compensating controls for the missing KMS: the token master key is held only in the platform's encrypted secret settings, rotated quarterly, and never in the DB or repository. Pick **AWS ap-south-1** instead if the owner values managed KMS and compliance posture over roughly ₹10–15k per month extra. This is a material decision for the owner.
+**RECOMMENDATION:** **DigitalOcean BLR1 for pilot and early MVP**, because of cost and operational simplicity, with every component containerised and provider-neutral (Postgres, Valkey/Redis protocol, S3 API) so moving to AWS later is a redeploy rather than a rewrite. Compensating controls for the missing KMS: the token master key is held only in the platform's encrypted secret settings, rotated quarterly, and never in the DB or repository. Pick **AWS ap-south-1** instead if the owner values managed KMS and compliance posture over roughly ₹10–15k per month extra. This is a material decision for the owner.
 
 ## 3. Deployment view (production, DigitalOcean variant)
 
@@ -33,14 +33,16 @@ flowchart TB
     U[Users / Meta / Razorpay] --> CDN[DO App Platform edge\nTLS, HTTP/2, rate limiting]
     subgraph APP[App Platform - VPC]
       W[web x1-2\nNext.js]
-      A[api x2\nNestJS]
-      K[worker x2\nNestJS]
+      A[api x2\nSpring Boot profile api\n1 GB]
+      K[worker x2\nSpring Boot profile worker\n2 GB]
+      AV[clamav x1\n2 GB]
     end
     CDN --> W
     CDN --> A
     A --> PG[(Managed PostgreSQL 16\nprimary + standby, PITR 7d)]
     K --> PG
-    A --> R[(Managed Valkey/Redis)]
+    K --> AV
+    A --> R[(Managed Valkey)]
     K --> R
     A --> S[(Spaces - private bucket)]
     K --> S
@@ -49,14 +51,14 @@ flowchart TB
     A & K & W --> MON[Sentry + log drain / Grafana Cloud]
 ```
 
-AWS variant: ALB + WAF → ECS Fargate services (web, api, worker) in private subnets → RDS Multi-AZ, ElastiCache, S3 (VPC endpoint), KMS, Secrets Manager, SES. Infrastructure is defined in Terraform/OpenTofu in `infra/deployment` (written only after D-14, applied only with approval).
+AWS variant: ALB + WAF → ECS Fargate services (web, api, worker, clamav) in private subnets → RDS Multi-AZ, ElastiCache, S3 (VPC endpoint), KMS, Secrets Manager, SES. Infrastructure is defined in Terraform/OpenTofu in `infra/deployment` (written only after D-14, applied only with approval).
 
 ## 4. Release process
 
-1. PR → CI (lint, typecheck, unit, integration with Testcontainers, RLS suite, build, gitleaks, dependency audit).
-2. Merge to `main` → build immutable images tagged with commit SHA → deploy to **staging** automatically → smoke tests.
+1. PR → CI: backend (`./mvnw verify`: compile, Spotless, SpotBugs, unit, Modulith verification, ArchUnit, integration with Testcontainers, RLS suite, OpenAPI drift check), contracts (TS regeneration drift check, oasdiff), web (lint, typecheck, test, build), security (gitleaks, dependency + licence checks).
+2. Merge to `main` → build immutable images (backend via Jib or Dockerfile on Temurin JRE; web via Node slim) tagged with commit SHA → deploy to **staging** automatically → smoke tests.
 3. **Production deploy = manual approval** (GitHub Environments protection) by the owner, per the CONFIRMED rule.
-4. Migrations run as a pre-deploy job with the `app_migrator` role. Expand/contract pattern (additive first, remove later) for zero-downtime deploys.
+4. Flyway migrations run as a pre-deploy job with the `app_migrator` role (the running app has Flyway disabled). Expand/contract pattern (additive first, remove later) for zero-downtime deploys.
 5. Rollback: redeploy the previous image. Migrations are backward-compatible for one release.
 
 ## 5. Availability, backup and DR (D-15)
@@ -77,16 +79,16 @@ AWS variant: ALB + WAF → ECS Fargate services (web, api, worker) in private su
 
 | Item | Pilot (≤ 10 tenants) | MVP launch (≤ 200 tenants) | Notes |
 |---|---|---|---|
-| DO App Platform: web, api, worker containers | 35–50 | 75–120 | 1 GB containers; 2 replicas api/worker at launch |
+| DO App Platform: web (1 GB), api (1 GB), worker (2 GB), clamav (2 GB) | 65–85 | 100–140 | 2 replicas api/worker at launch; JVM sizing per [15 §10.2](15_backend_framework_comparison.md); ClamAV keeps signatures in RAM (~1–1.5 GB) |
 | DO Managed PostgreSQL | 15–30 | 60–120 | Single node pilot; HA standby at launch |
-| DO Managed Valkey/Redis | 15 | 15–30 | |
+| DO Managed Valkey | 15 | 15–30 | Not on the job path |
 | DO Spaces | 5 | 5–10 | 250 GB included |
-| Staging environment | 30–45 | 30–45 | Smallest tiers |
+| Staging environment | 45–65 | 45–65 | Smallest tiers; single api+worker; ClamAV included |
 | Monitoring (Sentry dev/team, Grafana Cloud free tier) | 0–26 | 26–50 | Free tiers may suffice initially |
 | Email (Postmark/Resend/Brevo, or SES on AWS) | 0–15 | 15–20 | |
 | Domain + DNS + TLS | ~1–2 | ~1–2 | DNS via DO/Cloudflare free; TLS free |
-| **Total (DO)** | **≈ US$100–185 (₹8.6k–16k)** | **≈ US$230–400 (₹20k–34k)** | |
-| Equivalent on AWS ap-south-1 | ≈ US$180–260 | ≈ US$330–520 | Includes ALB, NAT/endpoints, KMS, Secrets Manager, CloudWatch |
+| **Total (DO)** | **≈ US$145–245 (₹12.5k–21k)** | **≈ US$265–440 (₹23k–38k)** | Up from US$100–185 / 230–400 in revision 1 (NestJS sizing, no ClamAV container) |
+| Equivalent on AWS ap-south-1 | ≈ US$240–330 | ≈ US$380–580 | Includes ALB, NAT/endpoints, KMS, Secrets Manager, CloudWatch |
 
 ### 6.2 Variable costs
 
@@ -104,4 +106,4 @@ Meta business verification and app review: no Meta fee, but time and effort. Leg
 
 ### 6.4 Illustrative break-even (hypothesis only)
 
-At launch scale (DO): fixed ≈ ₹30k plus AI ≈ ₹350 per tenant. With an average plan of ₹1,999 (BRD hypothesis), gross margin turns positive at roughly **18–20 paying tenants**, before payment fees, support and taxes. Pricing must be validated (BRD §12; D-03).
+At launch scale (DO): fixed ≈ ₹34k plus AI ≈ ₹350 per tenant. With an average plan of ₹1,999 (BRD hypothesis), gross margin turns positive at roughly **20–22 paying tenants**, before payment fees, support and taxes. Pricing must be validated (BRD §12; D-03).
