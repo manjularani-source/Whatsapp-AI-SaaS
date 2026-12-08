@@ -1,6 +1,6 @@
 # 16 — Architecture Correction Pass 1 (Revision 3)
 
-Stage 0 deliverable · Status: **Draft for owner review** · Date: 8 Dec 2026 · Triggered by the owner's review findings on revision 2 (Spring Boot finalisation).
+Stage 0 deliverable · Status: **Draft for owner review** · Date: 8 Dec 2026 · Triggered by the owner's review findings on revision 2 (Spring Boot finalisation). Revision 3.1 adds two final, narrowly scoped findings (C-08, C-09); no redesign.
 
 Scope: documentation only. No application code, no dependencies installed, no infrastructure, no commits, no branches. Stage 1 not started. **D-01, D-04 and D-13 remain PENDING OWNER APPROVAL**; every other decision, including the new D-31, remains pending.
 
@@ -15,6 +15,9 @@ Scope: documentation only. No application code, no dependencies installed, no in
 | **C-05** | RLS and grants for `audit_logs`, `support_sessions`, `ai_eval_cases` were unclear; `idempotency_keys.user_id` nullability and uniqueness unclear | New rule: **no nullable `tenant_id`**. `audit_logs` (tenant, NOT NULL) is split from `platform_audit_logs`, and `ai_eval_cases` (tenant) from `platform_eval_cases`. Each gets explicit policies, append-only enforcement and a purge function owned by `app_retention`. `support_sessions`: `tenant_id NOT NULL`, RLS forced, status column, tenant read and approve policies, creation by `app_platform` only. `idempotency_keys`: `user_id NOT NULL`, UK(tenant_id, user_id, key), composite FK to memberships, 409/422 semantics, and a documented path if machine clients are added later. `webhook_events` became a platform table | 03 §1 rules 8–9, §5.3, §5.5, §5.6, §7; 04 §3, §3.1, §4.5 (f); 08 §1; 10 T-20 |
 | **C-06** | AI debounce concurrency was not testable as written; priority depended on an unverified feature | Specified the **lock + watermark protocol** (conversation lock serialises scheduling and completion; completion reschedules or removes in one transaction). `ai_runs` unique per watermark. `ai-respond-sweep` added as a backstop. Concurrency tests **D-1…D-7** with a coverage oracle. **Priority is now optional** (off until E-8 proves it). Low-priority work is isolated by a semaphore instead | 09 §3, §4.4, §6, §6.1; 03 §5.4, §5.5, §5.6 (`scheduled_tasks.priority` conditional); 10 T-39; 12 §2.1 (E-5, E-8), §4 |
 | **C-07** | Version statuses disagreed between documents; GA and compatibility were implied without evidence | 02 §6.2 now separates **release evidence** (primary, secondary only, VERIFY) from **compatibility**, which no row claims until experiment **E-0** passes. Spring Boot 4.2 is marked "secondary only". Spring Modulith 2.2 GA is not verified. springdoc support for Boot 4.1/4.2 is VERIFY. D-04 no longer names 4.2.x as the baseline, and **D-30 is conditional** on five explicit checks plus E-0 | 02 §6.1, §6.2; 14 D-04, D-30; 12 prerequisites, §2.1 (E-0); Stage 0 report; PROJECT_STATUS |
+
+| **C-08** (final) | 04 §4.4 said every event record carries `tenantId`, contradicting the ingress-event exception | §4.4 now says every **tenant-scoped** event carries `tenantId`, except the sealed ingress events `WebhookReceived` and `PaymentWebhookReceived`, which carry only the webhook event ID and are processed exclusively through `PreTenantRoutingTask`; the task-execution row distinguishes the two wrappers. §3.2, §6 and 09 §1 principle 4 use the same wording | 04 header, §3.2 (intro), §4.4 (two rows), §6 (first bullet); 09 §1 (principle 4) |
+| **C-09** (final) | `app_platform` access to `audit_logs` was described as "metadata only" while relying on an RLS policy, which limits rows, not columns | No table-level SELECT for `app_platform`; column-level SELECT on `id, tenant_id, actor_type, actor_user_id, support_session_id, action, target_type, created_at` only. `target_id`, `ip_hash` and `metadata` are not readable, even during a support session. Negative integration test (i) and matrix row "Platform audit scope" added, including a canary check and the support-session case. `platform_audit_logs` unchanged | 04 header, §2.2 (`audit_logs` row), §3.1 (`audit_logs` row), §4.5 (test i), §11 (new row); 03 §5.6 (`audit_logs` row); 12 §2.1 (E-2 criteria) |
 
 The earlier chat summary of revision 2 said Spring Boot 4.2.0 was "confirmed". That overstated the evidence: only secondary sources were found. The documents now say so consistently.
 
@@ -46,6 +49,7 @@ Acceptance criteria for E-0 to E-8 are in [12 §2.1](12_backlog_and_dependencies
 | Every table with a `tenant_id` column has it NOT NULL. The platform tables `task_dispatches` and `job_dead_letters` carry an optional operational reference named `tenant_ref`, so the catalogue rule has no exceptions | Pass (03 §1 rule 8, §5.6) |
 | Priority scheduling is not required anywhere | Pass (09 §4.4; 03 `scheduled_tasks` conditional column) |
 | Decision status: D-01, D-04, D-13 "PENDING OWNER APPROVAL"; all others pending | Pass |
+| Revision 3.1: no remaining statement that *every* event carries `tenantId` without the ingress exception; no claim of `app_platform` metadata-only audit access that rests on RLS alone | Pass |
 
 ## 4. Unresolved issues after this pass
 
