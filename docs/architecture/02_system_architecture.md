@@ -1,6 +1,6 @@
 # 02 — System Architecture
 
-Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): rewritten for **Option B, Spring Boot + Java backend with Next.js + TypeScript dashboard**. The owner selected Option B. **D-01 is pending formal owner approval** ([14_decision_register.md](14_decision_register.md)). The NestJS evaluation is preserved in [15_backend_framework_comparison.md](15_backend_framework_comparison.md).
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): rewritten for **Option B, Spring Boot + Java backend with Next.js + TypeScript dashboard**. The owner selected Option B. **D-01 is pending formal owner approval** ([14_decision_register.md](14_decision_register.md)). The NestJS evaluation is preserved in [15_backend_framework_comparison.md](15_backend_framework_comparison.md). · Revision 3 (8 Dec 2026, correction pass [16](16_architecture_corrections.md)): api and worker DB roles (§1); Spring Boot / Modulith / springdoc lines made conditional on D-30 and experiment E-0, with release evidence separated from compatibility (§6); pre-tenant webhook routing in the inbound sequence (§8.1).
 
 ## 1. Architectural style
 
@@ -9,8 +9,8 @@ Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2
 | Process | Technology | Responsibility |
 |---|---|---|
 | `web` | Next.js (App Router) + React + TypeScript | Dashboard UI only. No business logic and no secrets. Calls the API through the generated TypeScript client (`contracts/`). |
-| `api` (profile `api`) | Spring Boot on Java LTS | REST API, Spring Security, webhooks (Meta, Razorpay), SSE realtime push. Webhooks are verified, persisted and acknowledged; work is handed off through the event/job pipeline ([09](09_background_jobs.md)). Schedules jobs but **does not execute** them. |
-| `worker` (profile `worker`) | Same Spring Boot artifact | Executes db-scheduler tasks: inbound processing, AI, sending, document ingestion, workflows, billing reconciliation, retention, rollups. Runs event-publication resubmission. |
+| `api` (profile `api`) | Spring Boot on Java LTS | REST API, Spring Security, webhooks (Meta, Razorpay), SSE realtime push. Webhooks are verified, persisted and acknowledged; work is handed off through the event/job pipeline ([09](09_background_jobs.md)). Schedules jobs but **does not execute** them. Connects as DB role `app_runtime` (+ `app_platform` for the admin console). **Cannot decrypt WhatsApp tokens and makes no Graph API calls with them.** |
+| `worker` (profile `worker`) | Same Spring Boot artifact | Executes db-scheduler tasks: webhook routing and processing, AI, sending, document ingestion, Embedded Signup completion and all other Graph calls with tenant tokens, workflows, billing reconciliation, retention, rollups. Runs event-publication resubmission. Connects as DB role `app_worker`, the only role allowed to read token material ([04 §2](04_tenant_isolation_rls.md)). |
 
 Shared infrastructure: **PostgreSQL 16+ with pgvector** (data, RLS, job store, event publication registry), **Valkey** (Redis-compatible; rate limits, SSE pub/sub, short-lived cache; **not** a job store), **S3-compatible object storage**, **ClamAV** (malware scanning), transactional email, error/trace monitoring.
 
@@ -121,9 +121,9 @@ The owner selected **Option B — Spring Boot** after reviewing [15_backend_fram
 | Concern | Choice | Notes |
 |---|---|---|
 | Language / runtime | **Java 25 LTS** (Eclipse Temurin) | Java 21 LTS is the fallback if any library lags |
-| Framework | **Spring Boot 4.2.x** (Spring Framework 7, Spring Security 7, Hibernate ORM 7) | Fallback: Spring Boot 4.1.x if Spring Modulith 2.2 GA is not confirmed at Stage 1 |
+| Framework | **Spring Boot 4.x** (Spring Framework 7, Spring Security 7, Hibernate ORM 7). Release line **4.2.x or 4.1.x, chosen by D-30 after experiment E-0** | Neither line's compatibility with the rest of this table is claimed yet (§6.2) |
 | Build | **Maven** (wrapper `mvnw`) for `backend/`; pnpm for `web/` and `contracts/typescript` | Maven chosen for founder familiarity; Gradle acceptable (D-04 sub-decision) |
-| Module boundaries | **Spring Modulith 2.2.x** (or 2.1.x with Boot 4.1) | `ApplicationModules.verify()`; module integration tests; event publication registry (JDBC) |
+| Module boundaries | **Spring Modulith**, the GA line that matches the chosen Boot line (2.1.x verified GA; 2.2.x only if its GA is confirmed) | `ApplicationModules.verify()`; module integration tests; event publication registry (JDBC) |
 | Persistence | Spring Data JPA (Hibernate 7) for aggregates; `JdbcClient` for search, analytics and read models | Hibernate `@TenantId` as second isolation layer ([04 §4.6](04_tenant_isolation_rls.md)); no `@ManyToOne` across aggregates |
 | Migrations | **Flyway** (SQL migrations incl. RLS, grants, functions) | Run as a separate deploy step with `app_migrator` |
 | Jobs | **db-scheduler** (`db-scheduler-spring-boot-4-starter`) + **Spring Modulith event publication registry** | Design in [09](09_background_jobs.md) |
@@ -135,7 +135,7 @@ The owner selected **Option B — Spring Boot** after reviewing [15_backend_fram
 | Documents | Apache Tika (type detection, charset), PDFBox 3, Apache POI | Safety design in [07 §8](07_ai_rag_architecture.md) |
 | Payments | `razorpay-java` SDK (or direct REST via `RestClient`) | Webhook HMAC verified in our code |
 | Validation | Jakarta Bean Validation at API boundaries | Client-side validation in `web` is UX only |
-| API contract | **springdoc-openapi 3.x** → `contracts/openapi/openapi.json` → `openapi-typescript` + `openapi-fetch` | Pipeline in [08 §1.1](08_api_inventory.md) |
+| API contract | **springdoc-openapi 3.x** (the release that declares support for the chosen Boot line) → `contracts/openapi/openapi.json` → `openapi-typescript` + `openapi-fetch` | Pipeline in [08 §1.1](08_api_inventory.md) |
 | Realtime | SSE (`SseEmitter` on virtual threads), fan-out via Valkey pub/sub | Tenant-scoped channels chosen by server |
 | Concurrency | **Virtual threads** enabled (`spring.threads.virtual.enabled=true`) | Tenant context propagation rules in 04 §4 |
 | Logging / tracing | Logback JSON (logstash encoder) with masking; Micrometer; OpenTelemetry Java agent; Actuator | Correlation ID filter; redaction tests |
@@ -145,18 +145,23 @@ The owner selected **Option B — Spring Boot** after reviewing [15_backend_fram
 
 ### 6.2 Version and licence verification (Step 3.7)
 
-Checked on **8 Dec 2026** with web searches against official sites and Maven Central listings where available. "Verified" means an official or primary source was found. "VERIFY" means it was not confirmed, or sources conflicted, and must be re-checked at the start of Stage 1, when exact patch versions are pinned through the Spring Boot BOM and Renovate.
+Checked on **8 Dec 2026** with web searches against official sites and Maven Central listings where available. Revision 3 separates two questions that the earlier wording mixed:
+
+- **Release evidence** (column "Status"): "Verified" means a primary source (the project's own site, release notes, reference documentation or Maven Central listing) shows the release or feature. "Secondary only" means only third-party trackers or articles were found. "VERIFY" means not confirmed or conflicting. **A GA claim is made only with primary-source evidence.**
+- **Compatibility:** **no row claims compatibility with any other row.** Compatibility of the selected set is established only by Stage 1 experiment **E-0** (dependency compatibility build and test, [12 §2.1](12_backlog_and_dependencies.md)). Until E-0 passes, every combination is "not tested", and D-30 stays conditional.
+
+Exact patch versions are pinned at the start of Stage 1 through the Spring Boot BOM and Renovate, after re-checking every VERIFY item.
 
 | Component | Proposed line | Evidence found | Status | Licence |
 |---|---|---|---|---|
 | Java | 25 LTS (fallback 21 LTS) | Java 25 is the current LTS (Sept 2025) | Known; **VERIFY** Boot 4.2 support matrix | GPLv2+CE (Temurin) |
-| Spring Boot | **4.2.x** | 4.2.0 released Nov 2026, OSS support to 31 Dec 2027; 4.1.3 latest 4.1 patch, OSS to 31 Jul 2027; 4.0 OSS ends 31 Dec 2026; 3.5 OSS ended 30 Jun 2026 (secondary EOL trackers) | **VERIFY** on spring.io (dates from secondary sources) | Apache-2.0 |
-| Spring Security | 7.x (via Boot BOM) | 7.x reference docs include built-in multi-factor authentication (`FactorGrantedAuthority`, `@EnableMultiFactorAuthentication`), one-time-token login and `Argon2PasswordEncoder` | Verified (docs.spring.io) | Apache-2.0 |
-| Spring Modulith | **2.2.x** with Boot 4.2 (2.1.x with Boot 4.1) | 2.1 GA June 2026 (spring.io blog); 2.2 RC1 Oct 2026; a 2.2.0 artifact listing exists but no GA announcement was found | 2.1 verified; **2.2 GA VERIFY** | Apache-2.0 |
+| Spring Boot | **4.2.x or 4.1.x** (D-30) | Secondary EOL trackers report 4.2.0 released Nov 2026 (OSS support to 31 Dec 2027) and 4.1.3 as the latest 4.1 patch (OSS to 31 Jul 2027); 4.0 OSS ends 31 Dec 2026; 3.5 OSS ended 30 Jun 2026. No primary (spring.io) confirmation was obtained | **Secondary only — VERIFY** GA and support dates on spring.io | Apache-2.0 |
+| Spring Security | 7.x (via Boot BOM) | 7.0 reference docs include built-in multi-factor authentication (`FactorGrantedAuthority`, `@EnableMultiFactorAuthentication`), one-time-token login and `Argon2PasswordEncoder` | **Features verified** (docs.spring.io 7.0 reference); the exact 7.x version comes from the chosen Boot BOM — VERIFY that the features are unchanged in it | Apache-2.0 |
+| Spring Modulith | 2.2.x **only if GA is confirmed**; otherwise 2.1.x | 2.1 GA June 2026 (spring.io blog); 2.2 RC1 Oct 2026 (spring.io blog); a 2.2.0 artifact listing was seen but no GA announcement | **2.1 GA verified; 2.2 GA not verified — VERIFY.** Which Boot line each Modulith line supports: VERIFY (E-0) | Apache-2.0 |
 | Hibernate ORM | 7.x (via Boot BOM) | Boot 4.1.0 ships Hibernate 7.4.x (forum report) | **VERIFY** exact line for Boot 4.2 | Apache-2.0 from Hibernate 7 (**VERIFY**; earlier versions LGPL-2.1) |
 | Flyway | via Boot BOM | Latest stable reported as 13.x (Nov 2026) or 12.x; sources conflict | **VERIFY**; confirm PostgreSQL support in OSS edition | Apache-2.0 (Community) |
-| db-scheduler | 16.x (`db-scheduler-spring-boot-4-starter`) | 16.12.0 on Maven Central; a dedicated Boot 4 starter exists | Version verified; **transaction participation VERIFY** (design in 09 does not depend on it) | Apache-2.0 |
-| springdoc-openapi | 3.x | 3.0.x targets Boot 4.0; 3.1.0 exists, reported to track Boot 4.1 | **VERIFY** line for Boot 4.2 | Apache-2.0 |
+| db-scheduler | 16.x (`db-scheduler-spring-boot-4-starter`) | 16.12.0 on Maven Central; a dedicated Boot 4 starter was reported | **Release verified** (Maven Central); starter support for the chosen Boot minor, Spring transaction participation, JSON serializer and priority support **VERIFY** (E-0, E-3, E-8; 09 has a fallback for E-3) | Apache-2.0 |
+| springdoc-openapi | 3.x | 3.0.x targets Boot 4.0 (project README); 3.1.0 exists and is reported (secondary) to track Boot 4.1; nothing found for Boot 4.2 | **VERIFY** for both 4.1 and 4.2; compatibility only via E-0 | Apache-2.0 |
 | openai-java | 4.x | 4.49.0 on Maven Central; official docs show 4.41.0 | Verified (official SDK) | Apache-2.0 (**VERIFY**) |
 | Apache Tika | 3.3.x (stable) — 4.0 evaluated in Stage 6 | 4.0.0 released Aug 2026 (major, breaking: Markdown default handler); 3.3.2 Jul 2026 | Verified (Apache dist changelogs) | Apache-2.0 |
 | Apache PDFBox | 3.0.x | 3.0.8 announced Jul 2026 | Verified (pdfbox.apache.org) | Apache-2.0 |
@@ -243,13 +248,14 @@ sequenceDiagram
     participant LLM as LLM provider
     Meta->>API: POST webhook (X-Hub-Signature-256)
     API->>API: Verify HMAC over raw body (app secret), size limit
-    API->>DB: TX: INSERT webhook_events ON CONFLICT DO NOTHING + event_publication (WebhookReceived)
+    API->>DB: TX (app_runtime, no tenant): app.ingest_webhook_event() + event_publication (WebhookReceived, ingress: no tenant)
     API-->>Meta: 200 OK (target < 500 ms)
-    L->>DB: TX: scheduleIfNotExists(task webhook-process, id = webhookEventId); mark publication completed
+    L->>DB: TX: task_dispatches + scheduleIfNotExists(webhook-route, id = webhookEventId); then publication completed
     W->>DB: poll/lock-and-fetch due executions
-    W->>DB: resolve tenant via phone_number_id (security-definer fn)
-    W->>DB: TX(tenant T): set_config at BEGIN; upsert customer, conversation; INSERT message (unique tenant_id+wamid)
-    W->>DB: same TX: publish MessageReceived → listener schedules ai-respond:{conversationId} at now+3 s
+    W->>DB: webhook-route (pre-tenant, app_worker): app.route_webhook_event() → per-tenant route rows, returns (tenantId, routeId) only
+    W->>DB: schedule webhook-process, id = tenantId:routeId
+    W->>DB: TX(tenant T): set_config at BEGIN; read own route slice; upsert customer, conversation; INSERT message (unique tenant_id+wamid)
+    W->>DB: same TX: publish MessageReceived → listener locks conversation, schedules ai-respond:{conversationId} at now+3 s (09 §6.1)
     W->>DB: ai-respond: lock conversation; check owner == AI and quotas
     W->>DB: retrieve context + tenant-scoped hybrid search
     W->>LLM: generate (structured output) — outside DB transaction

@@ -1,6 +1,6 @@
 # 08 — API Inventory (OpenAPI outline)
 
-Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): contract generation pipeline for Spring Boot → TypeScript (§1.1). Endpoint inventory unchanged.
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): contract generation pipeline for Spring Boot → TypeScript (§1.1). Endpoint inventory unchanged. · Revision 3 (8 Dec 2026, correction pass [16](16_architecture_corrections.md)): WhatsApp endpoints that need a tenant token became asynchronous (`202 Accepted`), because only the worker can decrypt tokens (§4); idempotency-key semantics clarified (§1).
 
 ## 1. Conventions
 
@@ -8,7 +8,8 @@ Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2
 - Auth: `__Host-sid` session cookie plus the CSRF token header `X-XSRF-TOKEN` on state-changing requests (05 §1.1). The **tenant comes from the session's active tenant and is never a path or body parameter.** Platform admin routes live under `/api/v1/platform/*`.
 - Errors: RFC 9457 `application/problem+json` with a stable `code`. 404 is used for "not found or not yours".
 - Pagination: cursor-based (`?cursor=&limit=` ≤ 100), response `{ data, nextCursor }`.
-- Idempotency: `Idempotency-Key` header **required** on POSTs that send messages, create exports or start payments. Stored 24 h, scoped per tenant and user.
+- Idempotency: `Idempotency-Key` header **required** on POSTs that send messages, create exports or start payments. Stored 24 h, unique per (tenant, user, key) (03 §5.6). Same key with a different request → `422`; same key while the first request is still running → `409`; same key after completion → the stored response is replayed.
+- Asynchronous operations: endpoints whose work runs in the worker return `202 Accepted` with the ID of a status resource. Completion is pushed over SSE and can be polled.
 - Rate limits: per IP for public endpoints; per user and per tenant for authenticated ones. `429` with `Retry-After`.
 - Each route declares a permission (see 05 §2.2). "Perm" below lists it.
 
@@ -68,11 +69,12 @@ flowchart LR
 | Method | Path | Purpose | Perm |
 |---|---|---|---|
 | POST | `/whatsapp/signup-sessions` | Start Embedded Signup (state nonce, app/config IDs) | `whatsapp.connection.manage` |
-| POST | `/whatsapp/signup-sessions/{state}/complete` | Exchange code server-side, connect | same |
+| POST | `/whatsapp/signup-sessions/{state}/complete` | Accept the authorisation code, **seal it for the worker** and queue `wa-signup-complete` → `202` (06 §3) | same |
+| GET | `/whatsapp/signup-sessions/{id}` | Signup status (`code_received` / `exchanging` / `connected` / `failed` + error code) | same |
 | GET | `/whatsapp/accounts` | Connected WABAs, numbers, quality, tier, health | `tenant.profile.read` |
-| POST | `/whatsapp/accounts/{id}/sync` · `/disconnect` | Re-sync / disconnect | `whatsapp.connection.manage` |
-| GET/POST | `/whatsapp/templates` | List / create & submit template | `whatsapp.templates.manage` |
-| GET/DELETE | `/whatsapp/templates/{id}` | Detail / delete | same |
+| POST | `/whatsapp/accounts/{id}/sync` · `/disconnect` | Re-sync / disconnect → `202`; executed by the worker | `whatsapp.connection.manage` |
+| GET/POST | `/whatsapp/templates` | List / create template (POST stores the draft and queues submission → `202`) | `whatsapp.templates.manage` |
+| GET/DELETE | `/whatsapp/templates/{id}` | Detail / delete (DELETE queues deletion at Meta → `202`) | same |
 
 ## 5. AI assistant
 

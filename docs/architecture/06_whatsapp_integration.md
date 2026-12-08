@@ -1,6 +1,6 @@
 # 06 — Meta WhatsApp Cloud API and Embedded Signup Integration
 
-Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): webhook persistence uses the Spring Modulith event registry; rate limiting via Bucket4j + Valkey. Integration design otherwise unchanged.
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): webhook persistence uses the Spring Modulith event registry; rate limiting via Bucket4j + Valkey. Integration design otherwise unchanged. · Revision 3 (8 Dec 2026, correction pass [16](16_architecture_corrections.md)): pre-tenant routing through `app.route_webhook_event()` (§2, §5); Embedded Signup completion and all Graph calls that use tenant tokens moved to the worker, with the authorisation code sealed so the api cannot open it (§3, §4, §7).
 
 > **VERIFY:** Meta's onboarding programmes, endpoints, permissions, pricing and policies change often. Everything here reflects the architect's knowledge as of mid-2026. It **must be re-validated against developers.facebook.com documentation at the start of Stage 4**, and any change brought back for approval. No unofficial APIs are used anywhere (CONFIRMED).
 
@@ -17,7 +17,7 @@ External prerequisites (owner action, no cost from Meta for the app itself): Met
 ## 2. Single app, multi-tenant webhook routing
 
 - **One Meta app → one webhook callback URL**: `https://api.<domain>/webhooks/meta/whatsapp`. Each tenant's WABA is subscribed to our app (`POST /{waba_id}/subscribed_apps`), so all tenants' events arrive at one endpoint.
-- Routing key: `entry[].changes[].value.metadata.phone_number_id` → `app.resolve_tenant_by_phone_number_id()` (see 04 §3.2). Account-level events (template status, quality, account updates) route on `entry[].id` (WABA ID) → `wa_business_accounts`.
+- Routing key: `entry[].changes[].value.metadata.phone_number_id`; account-level events (template status, quality, account updates) route on `entry[].id` (WABA ID). Routing is done in the worker by the restricted `webhook-route` task through `app.route_webhook_event()`, which splits a payload into **per-tenant route rows** so each tenant's handler sees only its own changes (04 §3.2, 09 §4.3).
 
 ## 3. Embedded Signup flow
 
@@ -29,6 +29,7 @@ sequenceDiagram
     participant FB as Meta Embedded Signup (FB JS SDK popup)
     participant API as api
     participant G as Graph API
+    participant WK as worker
     O->>WEB: Click "Connect WhatsApp"
     WEB->>API: POST /whatsapp/signup-sessions (creates state nonce, 10 min)
     API-->>WEB: {state, appId, configId}
@@ -37,19 +38,24 @@ sequenceDiagram
     FB-->>WEB: window message WA_EMBEDDED_SIGNUP {waba_id, phone_number_id} (session info)
     FB-->>WEB: auth response {code} (short-lived)
     WEB->>API: POST /whatsapp/signup-sessions/{state}/complete {code, waba_id, phone_number_id}
-    API->>G: GET /oauth/access_token?client_id&client_secret&code  (server-side only)
-    G-->>API: business integration system user access token
-    API->>G: GET /debug_token or /{waba_id}?fields=... (verify token grants access to this WABA)
-    API->>API: encrypt token (envelope), store wa_business_accounts + wa_phone_numbers + wa_credentials
-    API->>G: POST /{waba_id}/subscribed_apps
-    API->>G: POST /{phone_number_id}/register {messaging_product:'whatsapp', pin} (if required)
-    API->>G: GET /{waba_id}/phone_numbers, /message_templates (initial sync)
-    API-->>WEB: connected (display number, verified name, quality, limits)
+    API->>API: validate state (tenant, user, expiry, single use); seal code with worker public key
+    API->>API: TX: wa_signup_sessions.sealed_code, status=code_received; publish WhatsAppSignupCodeReceived
+    API-->>WEB: 202 Accepted {signupSessionId}
+    WK->>WK: wa-signup-complete (TenantTask): open sealed code with worker private key
+    WK->>G: GET /oauth/access_token?client_id&client_secret&code  (server-side only)
+    G-->>WK: business integration system user access token
+    WK->>G: GET /debug_token or /{waba_id}?fields=... (verify token grants access to this WABA)
+    WK->>WK: encrypt token (envelope), store wa_business_accounts + wa_phone_numbers + wa_credentials; erase sealed code
+    WK->>G: POST /{waba_id}/subscribed_apps
+    WK->>G: POST /{phone_number_id}/register {messaging_product:'whatsapp', pin} (if required)
+    WK->>G: GET /{waba_id}/phone_numbers, /message_templates (initial sync)
+    WK-->>WEB: status=connected (Valkey pub/sub → api SSE stream to the tenant)
+    WEB->>API: GET /whatsapp/signup-sessions/{id} (or SSE) → connected (display number, verified name, quality, limits)
 ```
 
 Security controls:
 
-- `code` is exchanged **only server-side**. The app secret never reaches the browser. The returned token is **never** returned to any client.
+- `code` is exchanged **only server-side, in the worker**. The api seals it immediately with the worker's public key (`WA_SIGNUP_SEALING_PUBLIC_KEY`, an X25519/HPKE-style sealed box or RSA-OAEP + AES-GCM; library choice in Stage 4) and never logs or stores it in clear, so the api process can neither use nor reveal it later. The worker opens it with the private key it alone holds (04 §2.1) and erases it after the exchange. The code is short-lived (VERIFY lifetime), so `wa-signup-complete` uses immediate execution and a short retry window. The app secret never reaches the browser. The returned token is **never** returned to any client and never enters the api process.
 - Session-info IDs sent by the browser are **untrusted**. The server confirms via Graph API that the new token actually has access to that `waba_id`/`phone_number_id` before saving.
 - The CSRF `state` binds the flow to the tenant and user that started it. It is single use and expires after 10 minutes.
 - If `phone_number_id` or `waba_id` is already linked to another tenant, the flow is refused and alerted (it would indicate a takeover attempt or a mis-connection).
@@ -59,7 +65,7 @@ Security controls:
 ## 4. Token storage and lifecycle
 
 - Envelope encryption: a per-record data key (AES-256-GCM) encrypts the token. The data key is wrapped by a KMS key (AWS KMS) or, on DigitalOcean, by a master key held in the secrets manager (D-14 impact). Stored as `token_ciphertext`, `token_dek_wrapped`, `kms_key_id`.
-- Decrypted only inside the worker/api process memory, for the length of a provider call. Never logged: the logger redacts `authorization` headers and `access_token` query params.
+- Decrypted **only inside the worker process** memory, for the length of a provider call (revision 3). The api has no grant on the token-material function, no SELECT on the secret columns and no master key or KMS permission (04 §2.1–2.2), so a compromised api cannot obtain tokens. Therefore **every Graph API call that uses a tenant token runs in the worker**: signup completion, account sync, template submission and deletion, disconnect, media download and message sending. The corresponding API endpoints accept the request, record it and return `202 Accepted`; results arrive through SSE or a status endpoint (08). Never logged: the logger redacts `authorization` headers and `access_token` query params.
 - Health check job (daily): validate token via `debug_token`. On invalid or expired token, mark the connection `needs_reauth`, notify the owner, and pause outbound sends.
 - Rotation: re-run Embedded Signup or a refresh procedure. The old ciphertext is destroyed after 30 days.
 - Revocation/disconnect: unsubscribe app from WABA, delete credentials, keep history read-only.
@@ -70,11 +76,11 @@ Security controls:
 |---|---|
 | Verification (GET) | `hub.mode=subscribe`, constant-time compare of `hub.verify_token` with the configured secret, echo `hub.challenge`. |
 | Signature (POST) | Compute HMAC-SHA256 of the **raw request body** with the app secret; constant-time compare with `X-Hub-Signature-256`. Reject with 401 and count metric. The controller receives the raw body as `byte[]` and verifies it before any JSON parsing (Spring `@RequestBody byte[]`; `MessageDigest.isEqual` for comparison). Body limit 1 MB. |
-| Persist then ACK | In one transaction: insert `webhook_events` (dedupe key = SHA-256 of `entry.id` + change field + message/status ID, or of the raw body if none) and publish `WebhookReceived` to the Spring Modulith event publication registry (transactional outbox, 09). Return **200 within < 500 ms**. Heavy work never happens inline. |
+| Persist then ACK | In one transaction: call `app.ingest_webhook_event()` (dedupe key = SHA-256 of `entry.id` + change field + message/status ID, or of the raw body if none) and, only if a new row was inserted, publish the ingress event `WebhookReceived(webhookEventId)` to the Spring Modulith event publication registry (transactional outbox, 09). Return **200 within < 500 ms**. Heavy work never happens inline, and the api never resolves the tenant: routing happens in the worker (04 §3.2). |
 | Idempotency | `UNIQUE(provider, dedupe_key)` on webhook events. `UNIQUE(tenant_id, provider_message_id)` on messages. Status events are deduped on `(message_id, status)` and are monotonic (`read` never downgrades to `delivered`). Meta can re-deliver for an extended period after failures (VERIFY duration), so dedupe records are kept ≥ 30 days. |
 | Ordering | Webhooks can arrive out of order. Messages are ordered by Meta `timestamp`, and statuses are applied via a state precedence rule. |
 | Replay protection | Signature + dedupe. Events with timestamps older than 7 days are stored but not acted on (no AI reply to stale messages). |
-| Unknown tenant | Stored `unroutable`, alert raised. |
+| Unknown tenant | The unresolved changes are marked `unroutable` on the event (other tenants' changes in the same payload are still routed); alert raised. |
 | Failure | Processing jobs retry with exponential backoff (max 8). Then dead-letter with visibility in the ops dashboard and a safe manual replay. |
 
 Event types handled (MVP): `messages` (text, image, audio, video, document, sticker, location, contacts, interactive replies, button, reaction, unsupported), `statuses` (sent/delivered/read/failed with error codes and pricing info), `message_template_status_update`, `phone_number_quality_update`, `account_update`, `account_review_update`. Others are stored and ignored.
@@ -95,7 +101,7 @@ Event types handled (MVP): `messages` (text, image, audio, video, document, stic
 
 ## 7. Templates
 
-- CRUD in-app: create (name, language, category, components), submit via `POST /{waba_id}/message_templates`, status via webhook plus periodic sync.
+- CRUD in-app: create (name, language, category, components); the api stores the draft and returns `202`; the worker task `wa-template-submit` submits via `POST /{waba_id}/message_templates`; status via webhook plus periodic sync.
 - Workflow and staff UI can only use templates with `APPROVED` status. Template variables are validated before sending.
 - Industry templates may include suggested message templates that each tenant must submit under its own WABA.
 

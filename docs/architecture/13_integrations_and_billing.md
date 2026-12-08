@@ -1,6 +1,6 @@
 # 13 — Integration Dependency Checklist and Billing Design
 
-Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): secret names and billing implementation notes for Spring Boot; ClamAV and Valkey added. Integration requirements unchanged.
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): secret names and billing implementation notes for Spring Boot; ClamAV and Valkey added. Integration requirements unchanged. · Revision 3 (8 Dec 2026, correction pass [16](16_architecture_corrections.md)): per-process configuration (api vs worker database credentials, worker-only token keys).
 
 ## 1. Integration dependency checklist
 
@@ -21,7 +21,7 @@ Owner actions are external and may involve verification, contracts or costs. **N
 | 10 | **GitHub** | Branch protection, required reviews, secret scanning + push protection, environments with required approval for production | Stage 1 | — | |
 | 11 | **Legal** | Counsel for privacy notice, terms, DPA, consent wording, children's data, GST invoicing | Before real data | — | |
 
-Platform-internal configuration (names only; bound via Spring `@ConfigurationProperties`, values from the environment/secret store): `TOKEN_ENCRYPTION_MASTER_KEY` (or `KMS_KEY_ID` on AWS); `DB_RUNTIME_URL` / `DB_RUNTIME_USERNAME` / `DB_RUNTIME_PASSWORD`; `DB_PLATFORM_URL` / `DB_PLATFORM_USERNAME` / `DB_PLATFORM_PASSWORD`; `DB_MIGRATOR_URL` / `DB_MIGRATOR_USERNAME` / `DB_MIGRATOR_PASSWORD` (**CI/CD migrate job only, never given to the running app**); `VALKEY_URL`; `CLAMAV_HOST` / `CLAMAV_PORT`; `S3_*` above. No session-signing secret is needed: sessions are random tokens stored hashed (05 §1.1).
+Platform-internal configuration (names only; bound via Spring `@ConfigurationProperties`, values from the environment/secret store; which process receives each one is fixed in [04 §2.1](04_tenant_isolation_rls.md) and enforced by a startup credential guard): `TOKEN_ENCRYPTION_MASTER_KEY` (or `KMS_KEY_ID` on AWS) — **worker only**; `WA_SIGNUP_SEALING_PUBLIC_KEY` — api only; `WA_SIGNUP_SEALING_PRIVATE_KEY` — **worker only**; `DB_RUNTIME_URL` / `DB_RUNTIME_USERNAME` / `DB_RUNTIME_PASSWORD` (`app_runtime`) — **api only**; `DB_WORKER_URL` / `DB_WORKER_USERNAME` / `DB_WORKER_PASSWORD` (`app_worker`) — **worker only**; `DB_PLATFORM_URL` / `DB_PLATFORM_USERNAME` / `DB_PLATFORM_PASSWORD` — api only; `DB_MIGRATOR_URL` / `DB_MIGRATOR_USERNAME` / `DB_MIGRATOR_PASSWORD` (**CI/CD migrate job only, never given to the running app**); `VALKEY_URL`; `CLAMAV_HOST` / `CLAMAV_PORT`; `S3_*` above. No session-signing secret is needed: sessions are random tokens stored hashed (05 §1.1).
 
 ## 2. Billing design (FR-09)
 
@@ -66,7 +66,7 @@ stateDiagram-v2
 
 - `RazorpayClient` adapter in module `billing` wraps the official `razorpay-java` SDK (or plain `RestClient` calls if the SDK lags; VERIFY licence and maintenance), with Resilience4j timeouts.
 - Signature checks use `javax.crypto.Mac` (`HmacSHA256`) and **constant-time comparison** (`MessageDigest.isEqual`). The webhook controller reads the **raw body bytes** before any JSON parsing.
-- The webhook controller persists `webhook_events` (provider `razorpay`, dedupe on the event ID header — VERIFY header name) and publishes `PaymentWebhookReceived` in one transaction. Processing runs in the `billing-webhook` task (09 §3), and reconciliation in the daily `billing-reconcile` task.
+- The webhook controller calls `app.ingest_payment_webhook()` (provider `razorpay`, dedupe on the event ID header — VERIFY header name) and, if the row is new, publishes the ingress event `PaymentWebhookReceived` in the same transaction. The restricted pre-tenant task `payment-route` resolves the tenant from the server-created order/subscription ID via `app.route_payment_webhook()` (04 §3.2); processing then runs in the tenant task `billing-webhook` (09 §3), and reconciliation in the daily `billing-reconcile` task.
 - Amounts are `long` paise; plan prices come only from `plans`/`plan_limits`.
 - The subscription state machine is plain domain code with explicit transition methods and tests for every edge in §2.2. Spring Statemachine is not needed.
 

@@ -1,6 +1,6 @@
 # 11 — Deployment Architecture and Infrastructure Cost Assumptions
 
-Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): container sizing for Spring Boot (JVM) and a ClamAV container added; costs recalculated (§6). Hosting recommendation unchanged.
+Stage 0 deliverable · Status: **Draft for owner review** · Revision 2 (8 Dec 2026): container sizing for Spring Boot (JVM) and a ClamAV container added; costs recalculated (§6). Hosting recommendation unchanged. · Revision 3 (8 Dec 2026, correction pass [16](16_architecture_corrections.md)): database connection budget for separate api/worker pools (§6). Totals unchanged pending VERIFY.
 
 > Nothing here has been provisioned. **No cloud resources will be created and no charges incurred without explicit owner approval** (CONFIRMED rule). All prices are **approximate public list prices as remembered by the architect (mid-2026), in USD, excluding taxes. VERIFY against the providers' pricing pages before any decision.** Conversion assumption: ₹86 / US$.
 
@@ -80,7 +80,7 @@ AWS variant: ALB + WAF → ECS Fargate services (web, api, worker, clamav) in pr
 | Item | Pilot (≤ 10 tenants) | MVP launch (≤ 200 tenants) | Notes |
 |---|---|---|---|
 | DO App Platform: web (1 GB), api (1 GB), worker (2 GB), clamav (2 GB) | 65–85 | 100–140 | 2 replicas api/worker at launch; JVM sizing per [15 §10.2](15_backend_framework_comparison.md); ClamAV keeps signatures in RAM (~1–1.5 GB) |
-| DO Managed PostgreSQL | 15–30 | 60–120 | Single node pilot; HA standby at launch |
+| DO Managed PostgreSQL | 15–30 | 60–120 | Single node pilot; HA standby at launch. Revision 3: the api and worker now use separate roles and pools (04 §2.1), about 76 connections at launch (2 api × 13 + 2 worker × 25). The smallest plans may allow fewer: use the provider's PgBouncer pool in transaction mode, or a larger plan. **VERIFY** the connection limit per plan before Stage 4. If a larger plan is needed, the launch estimate rises; this goes back to the owner with D-14 |
 | DO Managed Valkey | 15 | 15–30 | Not on the job path |
 | DO Spaces | 5 | 5–10 | 250 GB included |
 | Staging environment | 45–65 | 45–65 | Smallest tiers; single api+worker; ClamAV included |
